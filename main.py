@@ -2,21 +2,33 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer
+from fastapi.staticfiles import StaticFiles
+from pathlib import Path
+import os
 from routers import auth, content, agent, workflow, analytics, publishing, research, settings, support, user
 from utils.DbManager import DbManager
+from services.SchedulerService import start_scheduler, stop_scheduler
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
     Lifespan event handler for FastAPI application.
-    Initializes database connection on startup and closes on shutdown.
+    Initializes database connection and scheduler on startup, closes on shutdown.
     """
     # Startup: Initialize database connection
     app.state.db = DbManager()
     print("Database connection pool initialized")
 
+    # Startup: Start scheduled publishing service
+    await start_scheduler()
+    print("Scheduled publishing service started")
+
     yield
+
+    # Shutdown: Stop scheduler
+    await stop_scheduler()
+    print("Scheduled publishing service stopped")
 
     # Shutdown: Close database connections
     app.state.db.close_all_connections()
@@ -65,6 +77,11 @@ app.include_router(research.research_router, prefix="/research", tags=["research
 app.include_router(settings.settings_router, prefix="/settings", tags=["settings"])
 app.include_router(support.support_router, prefix="/support", tags=["support"])
 app.include_router(user.user_management_router, prefix="/user", tags=["user"])
+
+# Mount static files for generated images
+image_storage_path = Path(os.getenv("IMAGE_STORAGE_PATH", "./generated_images"))
+image_storage_path.mkdir(parents=True, exist_ok=True)
+app.mount("/images", StaticFiles(directory=str(image_storage_path)), name="images")
 
 
 @app.get("/")

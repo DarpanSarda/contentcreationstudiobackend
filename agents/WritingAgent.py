@@ -652,14 +652,16 @@ Generate the full content with proper formatting (use markdown for structure).""
                 "has_seo": content_data.get("seo") is not None
             }
 
+            content_data = {
+                "title": title,
+                "body": body,
+                "content_type": content_type,
+                "status": "completed",
+            }
             # Save to database
             result = self.content_service.create_content(
                 user_id=user_id,
-                title=title,
-                body=body,
-                content_type=content_type,
-                status="completed",
-                metadata=metadata
+                content_data=content_data
             )
 
             if not result.get("success"):
@@ -668,8 +670,9 @@ Generate the full content with proper formatting (use markdown for structure).""
                     "message": result.get("message", "Failed to save content")
                 }
 
-            content_id = result.get("content_id")
-
+            print(f"Saved content result: {result}")
+            content_id = result["content"]["id"] if result.get("content") else None
+            print(f"Extracted content ID: {content_id}")
             return {
                 "success": True,
                 "content_id": content_id

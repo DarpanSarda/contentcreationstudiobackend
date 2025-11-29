@@ -13,6 +13,7 @@ from agents.ImageAgent import ImageGenerationAgent
 from services.ContentService import ContentService
 from utils.AuthUtils import AuthUtils
 from utils.RedisManager import RedisManager
+from utils.DbManager import DbManager
 
 agent_router = APIRouter()
 security = HTTPBearer()
@@ -646,9 +647,15 @@ async def get_supported_styles(_: int = Depends(verify_token)):
 
 @agent_router.post("/generate-video")
 async def generate_video(user_id: int = Depends(verify_token)):
-    """Generate video using AI"""
-    # TODO: Implement VideoAgent
-    return {"message": "Generate video endpoint - Coming soon"}
+    """
+    Generate video using AI.
+
+    Note: Video generation feature is not yet implemented.
+    """
+    raise HTTPException(
+        status_code=501,
+        detail="Video generation not yet implemented"
+    )
 
 
 @agent_router.get("/status")
@@ -687,6 +694,25 @@ async def get_status(user_id: int = Depends(verify_token)):
             filters={"content_type": "image"}
         )
 
+        # Get active workflow statistics
+        db = DbManager()
+        try:
+            active_query = """
+                SELECT current_stage, COUNT(*) as count
+                FROM workflows
+                WHERE user_id = %s AND status = 'running'
+                GROUP BY current_stage
+            """
+            active_results = db.fetch_all(active_query, (user_id,))
+
+            # Parse active counts by stage
+            active_counts = {row[0]: row[1] for row in active_results}
+            research_active = active_counts.get('research', 0)
+            writing_active = active_counts.get('writing', 0)
+            image_active = active_counts.get('image', 0)
+        finally:
+            db.close_connection()
+
         logger.info(f"Retrieved agent status for user {user_id}")
 
         return {
@@ -694,12 +720,12 @@ async def get_status(user_id: int = Depends(verify_token)):
             "user_id": user_id,
             "research": {
                 "total": research_count,
-                "active": 0,  # TODO: Track active tasks
+                "active": research_active,
                 "completed": research_count
             },
             "write": {
                 "total": write_count,
-                "active": 0,  # TODO: Track active tasks
+                "active": writing_active,
                 "completed": write_count,
                 "breakdown": {
                     "articles": article_count,
@@ -709,7 +735,7 @@ async def get_status(user_id: int = Depends(verify_token)):
             },
             "images": {
                 "total": image_count,
-                "active": 0,  # TODO: Track active tasks
+                "active": image_active,
                 "completed": image_count
             },
             "available_agents": [

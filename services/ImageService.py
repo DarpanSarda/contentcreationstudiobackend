@@ -10,7 +10,7 @@ class ImageService:
     """
     
     def __init__(self):
-        self.hf_token = os.getenv("HUGGINGFACE_API_TOKEN")
+        self.hf_token = os.getenv("HUGGINGFACEHUB_TOKEN")
         self.client = InferenceClient(token=self.hf_token)
         
         self.model = "stabilityai/stable-diffusion-2-1"

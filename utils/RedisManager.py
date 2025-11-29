@@ -136,3 +136,40 @@ class RedisManager:
         except Exception as e:
             logger.error(f"Error checking key {key}: {e}")
             return False
+
+    # Alias methods for compatibility
+    def set_value(self, key: str, value: Any, expiry: Optional[int] = None) -> bool:
+        """Alias for set() method with expiry parameter."""
+        return self.set(key, value, expire=expiry)
+
+    def get_value(self, key: str) -> Optional[str]:
+        """Get value as string (no JSON parsing)."""
+        return self.get(key, parse_json=False)
+
+    # Token blacklist methods
+    def blacklist_token(self, token: str, expiry: int = 86400) -> bool:
+        """
+        Add a token to the blacklist.
+
+        Args:
+            token: JWT token to blacklist
+            expiry: Expiration time in seconds (default: 24 hours)
+
+        Returns:
+            bool: True if successful
+        """
+        key = f"blacklist:token:{token}"
+        return self.set(key, "blacklisted", expire=expiry)
+
+    def is_token_blacklisted(self, token: str) -> bool:
+        """
+        Check if a token is blacklisted.
+
+        Args:
+            token: JWT token to check
+
+        Returns:
+            bool: True if token is blacklisted
+        """
+        key = f"blacklist:token:{token}"
+        return self.exists(key)

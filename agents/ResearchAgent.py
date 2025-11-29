@@ -218,6 +218,7 @@ Provide a JSON response with the following structure:
             system_prompt = "You are a research assistant specialized in generating effective search queries. Always respond with valid JSON."
 
             response = await self.llm_service.generate_content(
+                system_prompt=system_prompt,
                 prompt=prompt,
                 options={"temperature": 0.7}
             )

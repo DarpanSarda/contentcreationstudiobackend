@@ -220,11 +220,72 @@ Generates AI images with prompt enhancement and style customization.
 - 4:3 (1600x1200) - Standard
 - 3:4 (1200x1600) - Vertical
 
-### Image Generation API Integration
+### Image Generation Implementation
 
-**Note:** The current implementation uses placeholder data. To enable actual image generation, integrate with one of the following:
+**Status:** ✅ Fully implemented using Stable Diffusion
 
-#### Option 1: Stable Diffusion (Recommended)
+The ImageGenerationAgent uses Stable Diffusion 2.1 to generate high-quality images locally. The implementation includes:
+
+#### Features
+- **Local Generation**: Runs Stable Diffusion on your hardware (GPU/CPU)
+- **Lazy Loading**: Model loads only when first image is generated
+- **Style Modifiers**: Automatic prompt enhancement based on style
+- **Reproducible Seeds**: Each image has a unique seed for reproducibility
+- **Async Processing**: Non-blocking generation using thread pools
+- **Disk Storage**: Images saved to `./generated_images/{user_id}/`
+- **Static Serving**: Images accessible via `/images/{path}`
+
+#### Installation
+
+```bash
+# Install image generation dependencies
+pip install -r requirements-image-gen.txt
+
+# Optional: For faster inference (NVIDIA GPU only)
+pip install xformers
+```
+
+#### Hardware Requirements
+- **Minimum**: 8GB RAM, CPU (slow)
+- **Recommended**: 16GB RAM, NVIDIA GPU with 6GB+ VRAM
+- **Optimal**: 32GB RAM, NVIDIA GPU with 12GB+ VRAM
+
+#### Configuration
+
+Set environment variables in `.env`:
+
+```env
+# Image generation model
+DIFFUSION_MODEL=stabilityai/stable-diffusion-2-1
+
+# Image storage path
+IMAGE_STORAGE_PATH=./generated_images
+```
+
+#### Model Options
+
+You can use different Stable Diffusion models:
+
+1. **SD 2.1** (Default): `stabilityai/stable-diffusion-2-1`
+2. **SD 1.5**: `runwayml/stable-diffusion-v1-5`
+3. **SD XL**: `stabilityai/stable-diffusion-xl-base-1.0` (requires more VRAM)
+4. **Custom Models**: Any HuggingFace diffusion model
+
+#### Performance Tuning
+
+Edit [ImageAgent.py:548](agents/ImageAgent.py:548) to adjust:
+
+```python
+# Quality vs speed
+num_inference_steps=30,  # Lower = faster, higher = better quality
+guidance_scale=7.5,      # Lower = creative, higher = faithful to prompt
+```
+
+#### Alternative API Integrations
+
+If you prefer cloud-based generation, replace `_generate_images` with:
+
+**Option 1: Replicate API**
 ```python
 # Install: pip install replicate
 import replicate
@@ -241,7 +302,7 @@ output = replicate.run(
 )
 ```
 
-#### Option 2: DALL-E (OpenAI)
+**Option 2: DALL-E (OpenAI)**
 ```python
 # Install: pip install openai
 import openai
@@ -252,26 +313,6 @@ response = openai.Image.create(
     size=f"{width}x{height}"
 )
 ```
-
-#### Option 3: Leonardo.ai
-```python
-# Use Leonardo.ai API
-import requests
-
-response = requests.post(
-    "https://cloud.leonardo.ai/api/rest/v1/generations",
-    headers={"Authorization": f"Bearer {api_key}"},
-    json={
-        "prompt": enhanced_prompt,
-        "negative_prompt": negative_prompt,
-        "num_images": num_images,
-        "width": width,
-        "height": height
-    }
-)
-```
-
-Update the `_generate_images` method in [ImageAgent.py](agents/ImageAgent.py:253) with your chosen implementation.
 
 ## Common Patterns
 

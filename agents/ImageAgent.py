@@ -5,8 +5,10 @@ Image Generation Agent for AI-powered image creation
 import logging
 import json
 import asyncio
+import os
 from typing import Dict, Any, List, Optional
 from datetime import datetime
+from pathlib import Path
 from services.ContentService import ContentService
 from services.LLMService import LLMService
 from services.EmbeddingService import EmbeddingService
@@ -33,6 +35,15 @@ class ImageGenerationAgent:
         self.embedding_service = EmbeddingService()
         self.qdrant_client = QdrantManager()
         self.collection_name = "image_embeddings"
+
+        # Diffusion model
+        self.pipe = None
+        self.model_loaded = False
+        self.model_name = os.getenv("DIFFUSION_MODEL", "stabilityai/stable-diffusion-3-medium")
+
+        # Image storage path
+        self.image_dir = Path(os.getenv("IMAGE_STORAGE_PATH", "./generated_images"))
+        self.image_dir.mkdir(parents=True, exist_ok=True)
 
         # Ensure collection exists
         self._ensure_collection()
@@ -75,6 +86,151 @@ class ImageGenerationAgent:
                 logger.info(f"Created collection: {self.collection_name}")
         except Exception as e:
             logger.error(f"Error ensuring collection: {e}")
+
+    def _load_model(self):
+        """Load the diffusion model (lazy loading)."""
+        if self.model_loaded:
+            return
+
+        try:
+            logger.info(f"Loading diffusion model: {self.model_name}")
+
+            # Import here to avoid loading if not needed
+            from diffusers import StableDiffusionPipeline
+            import torch
+            from huggingface_hub import whoami
+
+            # Determine device
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            logger.info(f"Using device: {device}")
+
+            # Check for Hugging Face token for gated models
+            hf_token = os.environ.get("HUGGINGFACEHUB_TOKEN")
+            if not hf_token:
+                logger.warning(
+                    "HUGGINGFACEHUB_TOKEN not set. If the model is gated (e.g. stabilityai/stable-diffusion-2-1) "
+                    "you must set HUGGINGFACEHUB_TOKEN in the environment or use `huggingface-cli login`."
+                )
+
+            # If token exists, do a whoami check (helps debug invalid token)
+            if hf_token:
+                try:
+                    info = whoami(token=hf_token)
+                    logger.info(f"Hugging Face auth OK: user={info.get('name')}")
+                except Exception as ex:
+                    logger.warning(f"Hugging Face token seems invalid: {ex}")
+
+            if device == "cpu":
+                logger.warning("Running on CPU - image generation will be slower (minutes per image). Install CUDA-enabled PyTorch if you have an NVIDIA GPU.")
+
+            # Decide dtype only for CUDA
+            torch_dtype = torch.float16 if device == "cuda" else None
+
+            # Load pipeline with explicit token usage if available
+            from_pretrained_kwargs = {
+                "safety_checker": None,
+                "requires_safety_checker": False
+            }
+            if torch_dtype is not None:
+                from_pretrained_kwargs["torch_dtype"] = torch_dtype
+
+            # Pass token explicitly if present (safe even if None)
+            self.pipe = StableDiffusionPipeline.from_pretrained(
+                self.model_name,
+                use_auth_token=hf_token if hf_token else None,
+                **from_pretrained_kwargs
+            )
+
+            # Move to device
+            self.pipe = self.pipe.to(device)
+
+            # Memory optimizations
+            try:
+                self.pipe.enable_attention_slicing()
+            except Exception:
+                logger.debug("enable_attention_slicing not available for this pipeline")
+
+            if device == "cuda":
+                try:
+                    # xformers helps a lot but may not be installed
+                    self.pipe.enable_xformers_memory_efficient_attention()
+                    logger.info("Enabled xformers memory efficient attention")
+                except Exception:
+                    logger.warning("xformers unavailable; consider installing for performance")
+
+            # On CPU also enable slicing
+            if device == "cpu":
+                try:
+                    self.pipe.enable_attention_slicing()
+                    logger.info("Enabled CPU attention slicing")
+                except Exception:
+                    logger.debug("CPU attention slicing not available")
+
+            self.model_loaded = True
+            logger.info("Diffusion model loaded successfully")
+
+        except ImportError as e:
+            logger.error(f"Failed to import diffusers/torch/hf: {e}")
+            raise ImportError(
+                "Missing packages. Install: pip install diffusers transformers accelerate huggingface_hub safetensors"
+            )
+        except Exception as e:
+            # Trap HF auth / repo errors and give specific hints
+            msg = str(e)
+            logger.error(f"Failed to load diffusion model: {msg}")
+
+            if "Repository Not Found" in msg or "401" in msg or "403" in msg:
+                raise RuntimeError(
+                    "Failed to fetch model from Hugging Face. Possible causes:\n"
+                    " - HUGGINGFACEHUB_TOKEN not set or invalid\n"
+                    " - You haven't accepted the model license on Hugging Face\n"
+                    " - The repo id is wrong or private\n\n"
+                    "Fixes: set HUGGINGFACEHUB_TOKEN, run `huggingface-cli login`, visit the model page and accept license, or use a public/local model."
+                ) from e
+
+            # Re-raise other exceptions
+            raise
+
+
+    def _save_image(self, image, prompt: str, user_id: int, image_index: int = 0) -> str:
+        """
+        Save generated image to disk.
+
+        Args:
+            image: PIL Image object
+            prompt: Original prompt
+            user_id: User ID
+            image_index: Index for multiple images
+
+        Returns:
+            Relative path to saved image
+        """
+        try:
+            # Create user directory
+            user_dir = self.image_dir / str(user_id)
+            user_dir.mkdir(parents=True, exist_ok=True)
+
+            # Generate filename with timestamp
+            timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+            # Sanitize prompt for filename (first 50 chars, alphanumeric only)
+            safe_prompt = "".join(c if c.isalnum() else "_" for c in prompt[:50])
+            filename = f"{timestamp}_{safe_prompt}_{image_index}.png"
+
+            # Full path
+            image_path = user_dir / filename
+
+            # Save image
+            image.save(image_path, format="PNG")
+
+            # Return relative path from image_dir
+            relative_path = str(image_path.relative_to(self.image_dir))
+
+            logger.info(f"Saved image to: {relative_path}")
+            return relative_path
+
+        except Exception as e:
+            logger.error(f"Error saving image: {e}")
+            raise
 
     async def generate(self, user_id: int, options: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -127,7 +283,8 @@ class ImageGenerationAgent:
                 style,
                 aspect_ratio,
                 negative_prompt,
-                num_images
+                num_images,
+                user_id
             )
 
             if not generation_result.get("success"):
@@ -333,16 +490,11 @@ Return only the enhanced prompt, no explanations."""
         style: str,
         aspect_ratio: str,
         negative_prompt: str,
-        num_images: int
+        num_images: int,
+        user_id: int = 0
     ) -> Dict[str, Any]:
         """
-        Generate images using AI image generation service.
-
-        Note: This is a placeholder implementation. In production, integrate with:
-        - Stable Diffusion API
-        - DALL-E API
-        - Midjourney API
-        - Or other image generation services
+        Generate images using Stable Diffusion.
 
         Args:
             prompt: Enhanced prompt
@@ -350,42 +502,160 @@ Return only the enhanced prompt, no explanations."""
             aspect_ratio: Aspect ratio
             negative_prompt: Negative prompt
             num_images: Number of images
+            user_id: User ID for saving images
 
         Returns:
-            Dict with generated image URLs/data
+            Dict with generated image data
         """
         try:
-            # TODO: Replace with actual image generation API call
-            # Example integration points:
-            # - Stable Diffusion: replicate.com, stability.ai
-            # - DALL-E: OpenAI API
-            # - Midjourney: via API when available
+            # Load model (lazy loading)
+            self._load_model()
 
-            logger.warning("Image generation API not configured - returning placeholder data")
+            # Get dimensions based on aspect ratio
+            width, height = self._get_dimensions(aspect_ratio)
 
-            # Placeholder response
-            images = []
+            # Add style-specific modifications to prompt
+            styled_prompt = self._apply_style_to_prompt(prompt, style)
+
+            logger.info(f"Generating {num_images} image(s) with prompt: {styled_prompt[:100]}...")
+
+            # Run generation in thread pool to avoid blocking
+            images_data = []
+
             for i in range(num_images):
-                images.append({
-                    "url": f"https://placeholder.com/image_{i+1}.jpg",
-                    "seed": 12345 + i,
-                    "width": self._get_dimensions(aspect_ratio)[0],
-                    "height": self._get_dimensions(aspect_ratio)[1],
-                    "format": "jpg"
-                })
+                logger.info(f"Generating image {i+1}/{num_images}...")
+
+                # Generate image
+                result = await asyncio.to_thread(
+                    self._generate_single_image,
+                    styled_prompt,
+                    negative_prompt,
+                    width,
+                    height,
+                    i
+                )
+
+                if result:
+                    # Save image to disk
+                    image_path = self._save_image(
+                        result["image"],
+                        prompt,
+                        user_id,
+                        i
+                    )
+
+                    # Prepare image data
+                    images_data.append({
+                        "url": f"/images/{image_path}",
+                        "path": image_path,
+                        "seed": result.get("seed", 0),
+                        "width": width,
+                        "height": height,
+                        "format": "png"
+                    })
+
+                    logger.info(f"Image {i+1}/{num_images} generated successfully")
 
             return {
                 "success": True,
-                "images": images,
-                "note": "Placeholder implementation - integrate with actual image generation API"
+                "images": images_data
             }
 
+        except ImportError as e:
+            logger.error(f"Missing dependencies: {e}")
+            return {
+                "success": False,
+                "message": "Image generation dependencies not installed. Install with: pip install diffusers torch transformers accelerate"
+            }
         except Exception as e:
             logger.error(f"Error generating images: {e}")
             return {
                 "success": False,
                 "message": f"Failed to generate images: {str(e)}"
             }
+
+    def _generate_single_image(
+        self,
+        prompt: str,
+        negative_prompt: str,
+        width: int,
+        height: int,
+        seed: int
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Generate a single image (runs in thread pool).
+
+        Args:
+            prompt: Styled prompt
+            negative_prompt: Negative prompt
+            width: Image width
+            height: Image height
+            seed: Random seed for reproducibility
+
+        Returns:
+            Dict with image and metadata
+        """
+        try:
+            import torch
+
+            # Set random seed for reproducibility
+            generator = torch.Generator(device=self.pipe.device).manual_seed(seed)
+
+            # Adjust steps based on device (CPU is slower)
+            num_steps = 10 if self.pipe.device.type == "cpu" else 30
+
+            logger.info(f"Generating image with {num_steps} steps on {self.pipe.device.type}")
+
+            # Generate image
+            result = self.pipe(
+                prompt=prompt,
+                negative_prompt=negative_prompt,
+                num_inference_steps=num_steps,  # Reduced for CPU
+                guidance_scale=7.5,             # How closely to follow prompt
+                width=width,
+                height=height,
+                generator=generator
+            )
+
+            return {
+                "image": result.images[0],
+                "seed": seed
+            }
+
+        except Exception as e:
+            logger.error(f"Error in single image generation: {e}")
+            return None
+
+    def _apply_style_to_prompt(self, prompt: str, style: str) -> str:
+        """
+        Apply style-specific modifications to the prompt.
+
+        Args:
+            prompt: Original prompt
+            style: Image style
+
+        Returns:
+            Modified prompt with style keywords
+        """
+        style_modifiers = {
+            "realistic": "photorealistic, highly detailed, sharp focus, professional photography",
+            "artistic": "artistic, creative, expressive, high quality art",
+            "cartoon": "cartoon style, vibrant colors, clean lines, animation quality",
+            "anime": "anime style, manga art, detailed anime illustration",
+            "3d-render": "3d render, octane render, unreal engine, ray tracing",
+            "oil-painting": "oil painting, classical art, brushstrokes, canvas texture",
+            "watercolor": "watercolor painting, soft colors, paper texture, artistic",
+            "sketch": "pencil sketch, hand-drawn, artistic linework, black and white",
+            "cyberpunk": "cyberpunk style, neon lights, futuristic, dystopian, high tech",
+            "fantasy": "fantasy art, magical, ethereal, high fantasy illustration",
+            "minimalist": "minimalist design, simple, clean, modern aesthetic",
+            "abstract": "abstract art, non-representational, creative, artistic expression"
+        }
+
+        modifier = style_modifiers.get(style, "")
+        if modifier:
+            return f"{prompt}, {modifier}"
+        return prompt
 
     def _get_dimensions(self, aspect_ratio: str) -> tuple:
         """
@@ -435,13 +705,15 @@ Return only the enhanced prompt, no explanations."""
             }
 
             # Save to database
+            content_data = {
+                "title" : title,
+                "body": body,
+                "content_type": "image",
+                "status": "completed",
+            }
             result = self.content_service.create_content(
                 user_id=user_id,
-                title=title,
-                body=body,
-                content_type="image",
-                status="completed",
-                metadata=metadata
+                content_data=content_data,
             )
 
             if not result.get("success"):

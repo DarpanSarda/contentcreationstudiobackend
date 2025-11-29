@@ -27,7 +27,7 @@ class LLMService:
             logger.error(f"Failed to initialize LLMService: {e}")
             raise
 
-    async def generate_content(self, prompt: str, options: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    async def generate_content(self, prompt: str,system_prompt: Optional[str] = "You are a professional content writer. Generate high-quality, engaging content based on the user's prompt.", options: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
         Generate content from a prompt.
 
@@ -49,8 +49,6 @@ class LLMService:
 
         try:
             logger.info(f"Generating content with prompt: {prompt[:100]}...")
-
-            system_prompt = "You are a professional content writer. Generate high-quality, engaging content based on the user's prompt."
 
             # Merge options with kwargs
             kwargs = options or {}
