@@ -2,13 +2,14 @@
 Analytics router - Content analytics and statistics
 """
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, Query
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import logging
 from utils.DbManager import DbManager
 from utils.AuthUtils import AuthUtils
 from utils.RedisManager import RedisManager
 from services.ContentService import ContentService
+from services.AnalyticsService import AnalyticsService
 
 analytics_router = APIRouter()
 security = HTTPBearer()
@@ -518,3 +519,105 @@ async def get_recent_activity(
             status_code=500,
             detail="Failed to get recent activity"
         )
+
+
+@analytics_router.get("/time-series")
+async def get_time_series(
+    metric: str = Query("views", description="Metric type: views, engagement, tasks, cost"),
+    days: int = Query(30, ge=1, le=365, description="Number of days (1-365)"),
+    user_id: int = Depends(verify_token)
+):
+    """
+    Get time-series analytics data for specified metric.
+    
+    Query Parameters:
+    - metric: Type of metric (views, engagement, tasks, cost)
+    - days: Number of days to retrieve (default: 30, max: 365)
+    
+    Returns:
+    - data: Array of daily data points
+    - metric: Metric type
+    - days: Number of days
+    - total_data_points: Count of data points
+    """
+    try:
+        analytics_service = AnalyticsService()
+        result = analytics_service.get_time_series_data(
+            user_id=user_id,
+            metric=metric,
+            days=days
+        )
+        
+        logger.info(f"Retrieved {metric} time-series for user {user_id} ({days} days)")
+        return result
+
+    except Exception as e:
+        logger.error(f"Error getting time-series: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@analytics_router.get("/content-types")
+async def get_content_type_analytics(user_id: int = Depends(verify_token)):
+    """
+    Get content type distribution analytics.
+    
+    Returns breakdown of content by type with counts and percentages.
+    """
+    try:
+        db = DbManager()
+        
+        # Get total content count
+        total_query = """
+            SELECT COUNT(*) as total
+            FROM content
+            WHERE user_id = %s
+        """
+        
+        total_result = db.execute_query(total_query, (user_id,), dict_cursor=True)
+        total = total_result[0].get('total', 0) if total_result else 0
+        
+        if total == 0:
+            return {
+                "success": True,
+                "content_types": []
+            }
+        
+        # Get content type distribution
+        query = """
+            SELECT 
+                content_type as type,
+                COUNT(*) as count
+            FROM content
+            WHERE user_id = %s
+            GROUP BY content_type
+            ORDER BY count DESC
+        """
+        
+        results = db.execute_query(query, (user_id,), dict_cursor=True)
+        
+        content_types = []
+        for row in results:
+            content_type = row.get('type', 'unknown')
+            count = row.get('count', 0)
+            percentage = round((count / total) * 100, 1)
+            
+            content_types.append({
+                "type": content_type,
+                "count": count,
+                "percentage": percentage
+            })
+        
+        logger.info(f"Retrieved content type analytics for user {user_id}")
+        
+        return {
+            "success": True,
+            "content_types": content_types,
+            "total": total
+        }
+    
+    except Exception as e:
+        logger.error(f"Error getting content type analytics: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to get content type analytics"
+        )
+

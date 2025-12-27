@@ -10,3 +10,6 @@ wheels/
 .venv
 
 .env
+
+# Firebase credentials
+config/firebase-service-account.json

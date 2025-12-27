@@ -659,93 +659,109 @@ async def generate_video(user_id: int = Depends(verify_token)):
 
 
 @agent_router.get("/status")
+@agent_router.get("s/status")  # Alias for /agents/status
 async def get_status(user_id: int = Depends(verify_token)):
     """
-    Get status of all agent tasks for current user.
+    Get real-time status of all AI agents.
 
     Returns:
-        Summary of agent tasks and their statuses
+        Detailed status for all agents including current tasks, queue length,
+        last activity, error messages, and performance metrics
     """
     try:
-        # Get research statistics
-        research_count = content_service.get_content_count(
-            user_id=user_id,
-            filters={"content_type": "research"}
-        )
-
-        # Get content writing statistics
-        article_count = content_service.get_content_count(
-            user_id=user_id,
-            filters={"content_type": "article"}
-        )
-        blog_count = content_service.get_content_count(
-            user_id=user_id,
-            filters={"content_type": "blog"}
-        )
-        social_count = content_service.get_content_count(
-            user_id=user_id,
-            filters={"content_type": "social"}
-        )
-        write_count = article_count + blog_count + social_count
-
-        # Get image statistics
-        image_count = content_service.get_content_count(
-            user_id=user_id,
-            filters={"content_type": "image"}
-        )
-
-        # Get active workflow statistics
-        db = DbManager()
-        try:
-            active_query = """
-                SELECT current_stage, COUNT(*) as count
-                FROM workflows
-                WHERE user_id = %s AND status = 'running'
-                GROUP BY current_stage
-            """
-            active_results = db.fetch_all(active_query, (user_id,))
-
-            # Parse active counts by stage
-            active_counts = {row[0]: row[1] for row in active_results}
-            research_active = active_counts.get('research', 0)
-            writing_active = active_counts.get('writing', 0)
-            image_active = active_counts.get('image', 0)
-        finally:
-            db.close_connection()
-
-        logger.info(f"Retrieved agent status for user {user_id}")
-
-        return {
-            "status": "active",
-            "user_id": user_id,
-            "research": {
-                "total": research_count,
-                "active": research_active,
-                "completed": research_count
-            },
-            "write": {
-                "total": write_count,
-                "active": writing_active,
-                "completed": write_count,
-                "breakdown": {
-                    "articles": article_count,
-                    "blogs": blog_count,
-                    "social": social_count
-                }
-            },
-            "images": {
-                "total": image_count,
-                "active": image_active,
-                "completed": image_count
-            },
-            "available_agents": [
-                "research",
-                "write",
-                "image",
-                "video (coming soon)"
-            ]
-        }
+        from services.AgentStatusService import AgentStatusService
+        
+        agent_service = AgentStatusService()
+        result = agent_service.get_agent_status(user_id)
+        
+        logger.info(f"Retrieved enhanced agent status for user {user_id}")
+        return result
 
     except Exception as e:
         logger.error(f"Get status error: {e}")
         raise HTTPException(status_code=500, detail="Failed to get agent status")
+
+
+@agent_router.get("/logs")
+@agent_router.get("s/logs")  # Alias for /agents/logs
+async def get_logs(
+    user_id: int = Depends(verify_token),
+    agent: Optional[str] = None,
+    level: Optional[str] = None,
+    time_range: Optional[str] = None,
+    limit: int = 50
+):
+    """
+    Get agent activity logs with filtering.
+
+    Query Parameters:
+        agent: Filter by agent name (research, writing, image, publishing)
+        level: Filter by log level (info, warning, error)
+        time_range: Time range filter (1h, 24h, 7d)
+        limit: Maximum number of logs to return (default: 50)
+
+    Returns:
+        Paginated logs with total counts
+    """
+    try:
+        from services.AgentLogsService import AgentLogsService
+        
+        # Validate parameters
+        if agent and agent not in ["research", "writing", "image", "publishing"]:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid agent. Must be one of: research, writing, image, publishing"
+            )
+        
+        if level and level not in ["info", "warning", "error"]:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid level. Must be one of: info, warning, error"
+            )
+        
+        if time_range and time_range not in ["1h", "24h", "7d"]:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid time_range. Must be one of: 1h, 24h, 7d"
+            )
+        
+        logs_service = AgentLogsService()
+        result = logs_service.get_logs(
+            user_id=user_id,
+            agent=agent,
+            level=level,
+            time_range=time_range,
+            limit=limit
+        )
+        
+        logger.info(f"Retrieved {result.get('filtered')} logs for user {user_id}")
+        return result
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Get logs error: {e}")
+        raise HTTPException(status_code=500, detail="Failed to get agent logs")
+
+
+@agent_router.get("/metrics")
+@agent_router.get("s/metrics")  # Alias for /agents/metrics
+async def get_metrics(user_id: int = Depends(verify_token)):
+    """
+    Get performance metrics for all agents.
+
+    Returns:
+        Performance metrics for each agent with trends and overall statistics
+    """
+    try:
+        from services.AgentLogsService import AgentLogsService
+        
+        logs_service = AgentLogsService()
+        result = logs_service.get_agent_metrics(user_id)
+        
+        logger.info(f"Retrieved agent metrics for user {user_id}")
+        return result
+
+    except Exception as e:
+        logger.error(f"Get metrics error: {e}")
+        raise HTTPException(status_code=500, detail="Failed to get agent metrics")

@@ -1,13 +1,15 @@
 import logging
-import time
 import uuid
+import asyncio
 from typing import Dict, Any, Optional, List
 from datetime import datetime
 from agents.ImageAgent import ImageGenerationAgent
 from agents.ResearchAgent import ResearchAgent
 from agents.WritingAgent import WritingAgent
 from agents.PublishingAgent import PublishingAgent
-import json
+from services.AgentLogsService import AgentLogsService
+from utils.CostCalculator import CostCalculator
+from utils.WebSocketManager import websocket_manager
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +29,7 @@ class OrchestratorAgent:
         self.writing_agent = WritingAgent()
         self.image_agent = ImageGenerationAgent()
         self.publishing_agent = PublishingAgent()
+        self.logs_service = AgentLogsService()
 
     async def execute_pipeline(
         self,
@@ -54,7 +57,17 @@ class OrchestratorAgent:
         start_time = datetime.now()
         workflow_id = str(uuid.uuid4())
 
-        logger.info(f"Starting pipeline {workflow_id} for user {user_id}, topic: {topic}")
+        logger.info(f"Starting pipeline {workflow_id} for user {user_id}, topic: {topic} , with stages: {stages}")
+        
+        # Log workflow start
+        self.logs_service.log_activity(
+            user_id=user_id,
+            agent_name="orchestrator",
+            level="info",
+            message=f"Starting workflow for topic: {topic}",
+            workflow_id=workflow_id,
+            details={"stages": stages}
+        )
 
         # Default to all stages if not specified
         if stages is None:
@@ -82,6 +95,15 @@ class OrchestratorAgent:
         try:
             # Save initial workflow state
             await self._save_workflow_state(workflow_state)
+            
+            # Log workflow initialized
+            self.logs_service.log_activity(
+                user_id=user_id,
+                agent_name="orchestrator",
+                level="info",
+                message="Workflow initialized and saved to database",
+                workflow_id=workflow_id
+            )
 
             # Stage 1: Research
             if "research" in stages:
@@ -105,6 +127,16 @@ class OrchestratorAgent:
                 if not research_result.get("success"):
                     workflow_state["failed_stages"].append("research")
                     workflow_state["errors"]["research"] = research_result.get("error")
+                    
+                    # Log research failure
+                    self.logs_service.log_activity(
+                        user_id=user_id,
+                        agent_name="research",
+                        level="error",
+                        message=f"Research stage failed: {research_result.get('message')}",
+                        workflow_id=workflow_id,
+                        details={"error": research_result.get("error")}
+                    )
 
                     # If research fails, stop pipeline
                     logger.error(f"Research stage failed for workflow {workflow_id}")
@@ -113,6 +145,19 @@ class OrchestratorAgent:
 
                 workflow_state["completed_stages"].append("research")
                 workflow_state["results"]["research"] = research_result
+                
+                # Log research success
+                self.logs_service.log_activity(
+                    user_id=user_id,
+                    agent_name="research",
+                    level="info",
+                    message=f"Research completed successfully",
+                    workflow_id=workflow_id,
+                    details={
+                        "research_id": research_result.get("research_id"),
+                        "sources_count": research_result.get("sources_count", 0)
+                    }
+                )
 
             # Stage 2: Writing
             if "writing" in stages:
@@ -135,6 +180,16 @@ class OrchestratorAgent:
                 if not writing_result.get("success"):
                     workflow_state["failed_stages"].append("writing")
                     workflow_state["errors"]["writing"] = writing_result.get("error")
+                    
+                    # Log writing failure
+                    self.logs_service.log_activity(
+                        user_id=user_id,
+                        agent_name="writing",
+                        level="error",
+                        message=f"Writing stage failed: {writing_result.get('message')}",
+                        workflow_id=workflow_id,
+                        details={"error": writing_result.get("error")}
+                    )
 
                     # If writing fails, stop pipeline
                     logger.error(f"Writing stage failed for workflow {workflow_id}")
@@ -143,6 +198,19 @@ class OrchestratorAgent:
 
                 workflow_state["completed_stages"].append("writing")
                 workflow_state["results"]["writing"] = writing_result
+                
+                # Log writing success
+                self.logs_service.log_activity(
+                    user_id=user_id,
+                    agent_name="writing",
+                    level="info",
+                    message="Content generated successfully",
+                    workflow_id=workflow_id,
+                    details={
+                        "content_id": writing_result.get("content_id"),
+                        "word_count": writing_result.get("word_count", 0)
+                    }
+                )
 
             # Stage 3: Image Generation
             if "image" in stages:
@@ -166,12 +234,32 @@ class OrchestratorAgent:
                 if not image_result.get("success"):
                     workflow_state["failed_stages"].append("image")
                     workflow_state["errors"]["image"] = image_result.get("error")
+                    
+                    # Log image failure
+                    self.logs_service.log_activity(
+                        user_id=user_id,
+                        agent_name="image",
+                        level="warning",
+                        message=f"Image generation failed (non-fatal): {image_result.get('message')}",
+                        workflow_id=workflow_id,
+                        details={"error": image_result.get("error")}
+                    )
 
                     # Image generation failure is non-fatal - continue pipeline
                     logger.warning(f"Image stage failed for workflow {workflow_id}, continuing...")
                 else:
                     workflow_state["completed_stages"].append("image")
                     workflow_state["results"]["image"] = image_result
+                    
+                    # Log image success
+                    self.logs_service.log_activity(
+                        user_id=user_id,
+                        agent_name="image",
+                        level="info",
+                        message="Image generated successfully",
+                        workflow_id=workflow_id,
+                        details={"image_id": image_result.get("image_id")}
+                    )
 
             # Stage 4: Publishing
             if "publishing" in stages:
@@ -194,12 +282,35 @@ class OrchestratorAgent:
                 if not publishing_result.get("success"):
                     workflow_state["failed_stages"].append("publishing")
                     workflow_state["errors"]["publishing"] = publishing_result.get("error")
+                    
+                    # Log publishing failure
+                    self.logs_service.log_activity(
+                        user_id=user_id,
+                        agent_name="publishing",
+                        level="warning",
+                        message=f"Publishing failed (non-fatal): {publishing_result.get('message')}",
+                        workflow_id=workflow_id,
+                        details={"error": publishing_result.get("error")}
+                    )
 
                     # Publishing failure is non-fatal
                     logger.warning(f"Publishing stage failed for workflow {workflow_id}")
                 else:
                     workflow_state["completed_stages"].append("publishing")
                     workflow_state["results"]["publishing"] = publishing_result
+                    
+                    # Log publishing success
+                    self.logs_service.log_activity(
+                        user_id=user_id,
+                        agent_name="publishing",
+                        level="info",
+                        message="Content published successfully",
+                        workflow_id=workflow_id,
+                        details={
+                            "platforms": publishing_result.get("platforms", []),
+                            "results": publishing_result.get("results", {})
+                        }
+                    )
 
             # Finalize workflow
             await self._finalize_workflow(workflow_state, "completed")
@@ -209,6 +320,20 @@ class OrchestratorAgent:
             duration = (end_time - start_time).total_seconds()
 
             logger.info(f"Pipeline {workflow_id} completed in {duration:.2f} seconds")
+            
+            # Log workflow completion
+            self.logs_service.log_activity(
+                user_id=user_id,
+                agent_name="orchestrator",
+                level="info",
+                message=f"Workflow completed successfully in {duration:.1f}s",
+                workflow_id=workflow_id,
+                details={
+                    "duration_seconds": duration,
+                    "completed_stages": workflow_state["completed_stages"],
+                    "failed_stages": workflow_state["failed_stages"]
+                }
+            )
 
             return {
                 "success": True,
@@ -227,6 +352,16 @@ class OrchestratorAgent:
             workflow_state["status"] = "error"
             workflow_state["errors"]["pipeline"] = str(e)
             await self._save_workflow_state(workflow_state)
+            
+            # Log pipeline error
+            self.logs_service.log_activity(
+                user_id=user_id,
+                agent_name="orchestrator",
+                level="error",
+                message=f"Pipeline execution failed: {str(e)}",
+                workflow_id=workflow_id,
+                details={"error": str(e)}
+            )
 
             return {
                 "success": False,
@@ -245,9 +380,22 @@ class OrchestratorAgent:
         options: Dict[str, Any]
     ) -> Dict[str, Any]:
         """Execute research stage."""
+        from datetime import datetime
+        
+        stage_start = datetime.now()
         logger.info(f"Starting research stage for workflow {workflow_state['workflow_id']}")
         workflow_state["current_stage"] = "research"
         await self._save_workflow_state(workflow_state)
+        
+        # Log stage start
+        self.logs_service.log_activity(
+            user_id=user_id,
+            agent_name="research",
+            level="info",
+            message=f"Starting research on topic: {topic}",
+            workflow_id=workflow_state['workflow_id'],
+            details={"depth": options.get("depth", "medium")}
+        )
 
         try:
             # Prepare research options
@@ -266,6 +414,21 @@ class OrchestratorAgent:
             )
 
             if result.get("success"):
+                # Record success metrics with cost
+                stage_duration = (datetime.now() - stage_start).total_seconds()
+                
+                # Calculate cost from token usage
+                cost = self._calculate_cost_from_result(result, "groq")
+                
+                self.logs_service.record_stage_metrics(
+                    user_id=user_id,
+                    agent_id="research",
+                    success=True,
+                    duration_seconds=stage_duration,
+                    workflow_id=workflow_state['workflow_id'],
+                    cost=cost
+                )
+                
                 logger.info(f"Research stage completed: research_id={result.get('research_id')}")
                 return {
                     "success": True,
@@ -274,6 +437,21 @@ class OrchestratorAgent:
                     "sources_count": len(result.get("data", {}).get("sources", []))
                 }
             else:
+                # Record failure metrics with cost
+                stage_duration = (datetime.now() - stage_start).total_seconds()
+                
+                # Even on failure, try to get cost if tokens were used
+                cost = self._calculate_cost_from_result(result, "groq")
+                
+                self.logs_service.record_stage_metrics(
+                    user_id=user_id,
+                    agent_id="research",
+                    success=False,
+                    duration_seconds=stage_duration,
+                    workflow_id=workflow_state['workflow_id'],
+                    cost=cost
+                )
+                
                 logger.error(f"Research stage failed: {result.get('message')}")
                 return {
                     "success": False,
@@ -282,6 +460,18 @@ class OrchestratorAgent:
                 }
 
         except Exception as e:
+            # Record error metrics with cost
+            stage_duration = (datetime.now() - stage_start).total_seconds()
+            
+            self.logs_service.record_stage_metrics(
+                user_id=user_id,
+                agent_id="research",
+                success=False,
+                duration_seconds=stage_duration,
+                workflow_id=workflow_state['workflow_id'],
+                cost=0.0  # No cost on exception
+            )
+            
             logger.error(f"Research stage error: {e}")
             return {
                 "success": False,
@@ -297,9 +487,22 @@ class OrchestratorAgent:
         options: Dict[str, Any]
     ) -> Dict[str, Any]:
         """Execute writing stage."""
+        from datetime import datetime
+        
+        stage_start = datetime.now()
         logger.info(f"Starting writing stage for workflow {workflow_state['workflow_id']}")
         workflow_state["current_stage"] = "writing"
         await self._save_workflow_state(workflow_state)
+        
+        # Log stage start
+        self.logs_service.log_activity(
+            user_id=user_id,
+            agent_name="writing",
+            level="info",
+            message=f"Starting content generation for: {topic}",
+            workflow_id=workflow_state['workflow_id'],
+            details={"content_type": options.get("content_type", "article")}
+        )
 
         try:
             # Get research_id from previous stage if available
@@ -325,6 +528,21 @@ class OrchestratorAgent:
             )
 
             if result.get("success"):
+                # Record success metrics with cost
+                stage_duration = (datetime.now() - stage_start).total_seconds()
+                
+                # Calculate cost from token usage
+                cost = self._calculate_cost_from_result(result, "groq")
+                
+                self.logs_service.record_stage_metrics(
+                    user_id=user_id,
+                    agent_id="writing",
+                    success=True,
+                    duration_seconds=stage_duration,
+                    workflow_id=workflow_state['workflow_id'],
+                    cost=cost
+                )
+                
                 content_data = result.get("data", {})
                 logger.info(f"Writing stage completed: content_id={result.get('content_id')}")
                 return {
@@ -335,6 +553,20 @@ class OrchestratorAgent:
                     "seo": content_data.get("seo")
                 }
             else:
+                # Record failure metrics with cost
+                stage_duration = (datetime.now() - stage_start).total_seconds()
+                
+                cost = self._calculate_cost_from_result(result, "groq")
+                
+                self.logs_service.record_stage_metrics(
+                    user_id=user_id,
+                    agent_id="writing",
+                    success=False,
+                    duration_seconds=stage_duration,
+                    workflow_id=workflow_state['workflow_id'],
+                    cost=cost
+                )
+                
                 logger.error(f"Writing stage failed: {result.get('message')}")
                 return {
                     "success": False,
@@ -343,6 +575,18 @@ class OrchestratorAgent:
                 }
 
         except Exception as e:
+            # Record error metrics with cost
+            stage_duration = (datetime.now() - stage_start).total_seconds()
+            
+            self.logs_service.record_stage_metrics(
+                user_id=user_id,
+                agent_id="writing",
+                success=False,
+                duration_seconds=stage_duration,
+                workflow_id=workflow_state['workflow_id'],
+                cost=0.0
+            )
+            
             logger.error(f"Writing stage error: {e}")
             return {
                 "success": False,
@@ -358,9 +602,22 @@ class OrchestratorAgent:
         options: Dict[str, Any]
     ) -> Dict[str, Any]:
         """Execute image generation stage."""
+        from datetime import datetime
+        
+        stage_start = datetime.now()
         logger.info(f"Starting image stage for workflow {workflow_state['workflow_id']}")
         workflow_state["current_stage"] = "image"
         await self._save_workflow_state(workflow_state)
+        
+        # Log stage start
+        self.logs_service.log_activity(
+            user_id=user_id,
+            agent_name="image",
+            level="info",
+            message="Starting image generation",
+            workflow_id=workflow_state['workflow_id'],
+            details={"style": options.get("style", "realistic")}
+        )
 
         try:
             # Generate image prompt from topic or content
@@ -390,6 +647,21 @@ class OrchestratorAgent:
             )
 
             if result.get("success"):
+                # Record success metrics with cost
+                stage_duration = (datetime.now() - stage_start).total_seconds()
+                
+                # Image generation cost (assuming stable-diffusion or similar)
+                cost = CostCalculator.calculate_image_cost("stable-diffusion", 1)
+                
+                self.logs_service.record_stage_metrics(
+                    user_id=user_id,
+                    agent_id="image",
+                    success=True,
+                    duration_seconds=stage_duration,
+                    workflow_id=workflow_state['workflow_id'],
+                    cost=cost
+                )
+                
                 image_data = result.get("data", {})
                 logger.info(f"Image stage completed: image_id={result.get('image_id')}")
                 return {
@@ -399,6 +671,18 @@ class OrchestratorAgent:
                     "metadata": result.get("metadata")
                 }
             else:
+                # Record failure metrics with cost
+                stage_duration = (datetime.now() - stage_start).total_seconds()
+                
+                self.logs_service.record_stage_metrics(
+                    user_id=user_id,
+                    agent_id="image",
+                    success=False,
+                    duration_seconds=stage_duration,
+                    workflow_id=workflow_state['workflow_id'],
+                    cost=0.0  # No cost on failure
+                )
+                
                 logger.error(f"Image stage failed: {result.get('message')}")
                 return {
                     "success": False,
@@ -407,6 +691,18 @@ class OrchestratorAgent:
                 }
 
         except Exception as e:
+            # Record error metrics with cost
+            stage_duration = (datetime.now() - stage_start).total_seconds()
+            
+            self.logs_service.record_stage_metrics(
+                user_id=user_id,
+                agent_id="image",
+                success=False,
+                duration_seconds=stage_duration,
+                workflow_id=workflow_state['workflow_id'],
+                cost=0.0
+            )
+            
             logger.error(f"Image stage error: {e}")
             return {
                 "success": False,
@@ -421,9 +717,22 @@ class OrchestratorAgent:
         options: Dict[str, Any]
     ) -> Dict[str, Any]:
         """Execute publishing stage."""
+        from datetime import datetime
+        
+        stage_start = datetime.now()
         logger.info(f"Starting publishing stage for workflow {workflow_state['workflow_id']}")
         workflow_state["current_stage"] = "publishing"
         await self._save_workflow_state(workflow_state)
+        
+        # Log stage start
+        self.logs_service.log_activity(
+            user_id=user_id,
+            agent_name="publishing",
+            level="info",
+            message="Starting content publishing",
+            workflow_id=workflow_state['workflow_id'],
+            details={"platforms": options.get("platforms", [])}
+        )
 
         try:
             # Get content_id from writing stage
@@ -462,6 +771,21 @@ class OrchestratorAgent:
             )
 
             if result.get("success"):
+                # Record success metrics with cost
+                stage_duration = (datetime.now() - stage_start).total_seconds()
+                
+                # Publishing typically doesn't have AI costs
+                cost = 0.0
+                
+                self.logs_service.record_stage_metrics(
+                    user_id=user_id,
+                    agent_id="publishing",
+                    success=True,
+                    duration_seconds=stage_duration,
+                    workflow_id=workflow_state['workflow_id'],
+                    cost=cost
+                )
+                
                 logger.info(f"Publishing stage completed: {len(platforms)} platforms")
                 return {
                     "success": True,
@@ -470,6 +794,18 @@ class OrchestratorAgent:
                     "summary": result.get("summary")
                 }
             else:
+                # Record failure metrics with cost
+                stage_duration = (datetime.now() - stage_start).total_seconds()
+                
+                self.logs_service.record_stage_metrics(
+                    user_id=user_id,
+                    agent_id="publishing",
+                    success=False,
+                    duration_seconds=stage_duration,
+                    workflow_id=workflow_state['workflow_id'],
+                    cost=0.0
+                )
+                
                 logger.error(f"Publishing stage failed: {result.get('message')}")
                 return {
                     "success": False,
@@ -479,12 +815,62 @@ class OrchestratorAgent:
                 }
 
         except Exception as e:
+            # Record error metrics with cost
+            stage_duration = (datetime.now() - stage_start).total_seconds()
+            
+            self.logs_service.record_stage_metrics(
+                user_id=user_id,
+                agent_id="publishing",
+                success=False,
+                duration_seconds=stage_duration,
+                workflow_id=workflow_state['workflow_id'],
+                cost=0.0
+            )
+            
             logger.error(f"Publishing stage error: {e}")
             return {
                 "success": False,
                 "error": "PUBLISHING_ERROR",
                 "message": str(e)
             }
+
+    def _calculate_cost_from_result(self, result: Dict[str, Any], model: str = "groq") -> float:
+        """
+        Extract token usage from agent result and calculate cost.
+        
+        Args:
+            result: Agent execution result
+            model: Model name for pricing
+            
+        Returns:
+            Cost in USD
+        """
+        try:
+            # Check if result has usage data
+            usage = result.get("usage") or result.get("data", {}).get("usage")
+            
+            if not usage:
+                return 0.0
+            
+            input_tokens = usage.get("prompt_tokens", 0)
+            output_tokens = usage.get("completion_tokens", 0)
+            
+            if input_tokens == 0 and output_tokens == 0:
+                return 0.0
+            
+            # Calculate cost
+            cost = CostCalculator.calculate_llm_cost(
+                model=model,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens
+            )
+            
+            logger.debug(f"Calculated cost: ${cost} (input: {input_tokens}, output: {output_tokens})")
+            return cost
+            
+        except Exception as e:
+            logger.error(f"Error calculating cost: {e}")
+            return 0.0
 
     async def _save_workflow_state(self, workflow_state: Dict[str, Any]) -> None:
         """Save workflow state to database."""
@@ -494,48 +880,66 @@ class OrchestratorAgent:
 
             db = DbManager()
 
-            try:
-                # Use INSERT ... ON CONFLICT to handle upsert
-                upsert_query = """
-                    INSERT INTO workflows
-                    (workflow_id, user_id, topic, stages, current_stage, completed_stages,
-                     failed_stages, results, errors, status, started_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (workflow_id)
-                    DO UPDATE SET
-                        current_stage = EXCLUDED.current_stage,
-                        completed_stages = EXCLUDED.completed_stages,
-                        failed_stages = EXCLUDED.failed_stages,
-                        results = EXCLUDED.results,
-                        errors = EXCLUDED.errors,
-                        status = EXCLUDED.status,
-                        updated_at = NOW()
-                """
-                db.execute_update(
-                    upsert_query,
-                    (
-                        workflow_state["workflow_id"],
-                        workflow_state["user_id"],
-                        workflow_state["topic"],
-                        json.dumps(workflow_state["stages"]),
-                        workflow_state.get("current_stage"),
-                        json.dumps(workflow_state.get("completed_stages", [])),
-                        json.dumps(workflow_state.get("failed_stages", [])),
-                        json.dumps(workflow_state.get("results", {})),
-                        json.dumps(workflow_state.get("errors", {})),
-                        workflow_state["status"],
-                        workflow_state["started_at"]
-                    )
+            # Use INSERT ... ON CONFLICT to handle upsert
+            upsert_query = """
+                INSERT INTO workflows
+                (workflow_id, user_id, topic, stages, current_stage, completed_stages,
+                 failed_stages, results, errors, status, started_at, completed_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (workflow_id)
+                DO UPDATE SET
+                    current_stage = EXCLUDED.current_stage,
+                    completed_stages = EXCLUDED.completed_stages,
+                    failed_stages = EXCLUDED.failed_stages,
+                    results = EXCLUDED.results,
+                    errors = EXCLUDED.errors,
+                    status = EXCLUDED.status,
+                    completed_at = EXCLUDED.completed_at,
+                    updated_at = NOW()
+            """
+            db.execute_update(
+                upsert_query,
+                (
+                    workflow_state["workflow_id"],
+                    workflow_state["user_id"],
+                    workflow_state["topic"],
+                    json.dumps(workflow_state["stages"]),
+                    workflow_state.get("current_stage"),
+                    json.dumps(workflow_state.get("completed_stages", [])),
+                    json.dumps(workflow_state.get("failed_stages", [])),
+                    json.dumps(workflow_state.get("results", {})),
+                    json.dumps(workflow_state.get("errors", {})),
+                    workflow_state["status"],
+                    workflow_state["started_at"],
+                    workflow_state.get("completed_at")
                 )
+            )
 
-                logger.debug(f"Workflow state saved: {workflow_state['workflow_id']}")
-
-            finally:
-                db.close_connection()
+            logger.debug(f"Workflow state saved: {workflow_state['workflow_id']}")
 
         except Exception as e:
             logger.error(f"Error saving workflow state: {e}")
             # Don't fail the pipeline if state save fails
+
+    async def _broadcast_workflow_update(self, workflow_id: str, user_id: int, update_data: Dict[str, Any]):
+        """Broadcast workflow update via WebSocket"""
+        try:
+            message = {
+                "type": "workflow_update",
+                "workflow_id": workflow_id,
+                "timestamp": datetime.now().isoformat(),
+                **update_data
+            }
+            
+            # Broadcast to workflow-specific connections
+            await websocket_manager.broadcast_to_workflow(workflow_id, message)
+            
+            # Also broadcast to user's general connections
+            await websocket_manager.broadcast_to_user(user_id, message)
+            
+        except Exception as e:
+            logger.error(f"Error broadcasting workflow update: {e}")
+            # Don't fail workflow if broadcast fails
 
     async def _finalize_workflow(self, workflow_state: Dict[str, Any], status: str) -> None:
         """Finalize workflow with completion status."""
@@ -544,8 +948,31 @@ class OrchestratorAgent:
         workflow_state["current_stage"] = None
 
         await self._save_workflow_state(workflow_state)
+        
+        # Broadcast completion
+        await self._broadcast_workflow_update(
+            workflow_state['workflow_id'],
+            workflow_state['user_id'],
+            {
+                "status": status,
+                "message": f"Workflow {status}",
+                "completed_at": workflow_state["completed_at"]
+            }
+        )
 
         logger.info(f"Workflow {workflow_state['workflow_id']} finalized with status: {status}")
+        
+        # Send workflow completion notification
+        try:
+            from utils.NotificationHelper import send_workflow_notification
+            await send_workflow_notification(
+                user_id=workflow_state['user_id'],
+                workflow_id=workflow_state['workflow_id'],
+                topic=workflow_state['topic'],
+                status=status
+            )
+        except Exception as e:
+            logger.error(f"Failed to send workflow notification: {e}")
 
     def _parse_json_field(self, value, default):
         """

@@ -141,6 +141,51 @@ async def get_all_content(
 
 
 @content_router.get("/user/my-content")
+
+
+@content_router.get("/my")
+async def get_my_content_v2(
+    user_id: int = Depends(verify_token),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(10, ge=1, le=100),
+    status: Optional[str] = Query(None)
+):
+    """
+    Get current user's content with frontend-compatible format.
+    
+    Query Parameters:
+        page: Page number (default: 1)
+        per_page: Items per page (default: 10)
+        status: Filter by status (all, draft, published, scheduled)
+    """
+    try:
+        offset = (page - 1) * per_page
+        
+        # Build filters
+        filters = {}
+        if status and status != "all":
+            filters["status"] = status
+        
+        # Get content
+        content_list = content_service.get_content_by_user(user_id, per_page, offset)
+        
+        # Get total count with filters
+        total_count = content_service.get_content_count(
+            user_id=user_id,
+            filters=filters if filters else None
+        )
+        
+        return {
+            "content": content_list,
+            "total": total_count,
+            "page": page,
+            "per_page": per_page
+        }
+    
+    except Exception as e:
+        logger.error(f"Get my content error: {e}")
+        raise HTTPException(status_code=500, detail="Failed to get content")
+
 async def get_my_content(
     user_id: int = Depends(verify_token),
     limit: int = Query(50, ge=1, le=100),

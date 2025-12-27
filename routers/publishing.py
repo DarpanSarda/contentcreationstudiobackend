@@ -108,6 +108,27 @@ async def publish_content(
             )
 
         # Return results
+        success_count = result.get("summary", {}).get("successful", 0)
+        
+        # Send notification if at least one platform succeeded
+        if success_count > 0:
+            try:
+                from utils.NotificationHelper import send_content_notification
+                from services.ContentService import ContentService
+                
+                content_service = ContentService()
+                content = content_service.get_content_by_id(data.content_id)
+                content_title = content.get("title", "Untitled") if content else "Untitled"
+                
+                await send_content_notification(
+                    user_id=user_id,
+                    content_id=data.content_id,
+                    content_title=content_title,
+                    action="published"
+                )
+            except Exception as e:
+                logger.error(f"Failed to send notification: {e}")
+        
         return {
             "message": "Publishing completed",
             "results": result.get("results"),
@@ -206,7 +227,7 @@ async def save_platform_credentials(
 
         # Check if credentials already exist
         check_query = """
-            SELECT id FROM publishing_credentials
+            SELECT id FROM platform_connections
             WHERE user_id = %s AND platform = %s
         """
         existing = db.execute_query(check_query, (user_id, data.platform))
@@ -214,7 +235,7 @@ async def save_platform_credentials(
         if existing:
             # Update existing credentials
             update_query = """
-                UPDATE publishing_credentials
+                UPDATE platform_connections
                 SET credentials = %s, settings = %s, updated_at = NOW()
                 WHERE user_id = %s AND platform = %s
             """
@@ -231,7 +252,7 @@ async def save_platform_credentials(
         else:
             # Insert new credentials
             insert_query = """
-                INSERT INTO publishing_credentials
+                INSERT INTO platform_connections
                 (user_id, platform, credentials, settings, is_active)
                 VALUES (%s, %s, %s, %s, TRUE)
             """
@@ -276,7 +297,7 @@ async def get_user_credentials(user_id: int = Depends(verify_token)):
 
         query = """
             SELECT platform, is_active, created_at, updated_at
-            FROM publishing_credentials
+            FROM platform_connections
             WHERE user_id = %s
             ORDER BY platform
         """
@@ -326,7 +347,7 @@ async def delete_platform_credentials(
 
         # Soft delete - set is_active to FALSE
         query = """
-            UPDATE publishing_credentials
+            UPDATE platform_connections
             SET is_active = FALSE, updated_at = NOW()
             WHERE user_id = %s AND platform = %s
         """
@@ -392,6 +413,17 @@ async def test_platform_connection(
                     "details": test_result.get("details")
                 }
             else:
+                # Send platform issue notification
+                try:
+                    from utils.NotificationHelper import send_platform_notification
+                    await send_platform_notification(
+                        user_id=user_id,
+                        platform=platform,
+                        issue=test_result.get('message', 'Connection test failed')
+                    )
+                except Exception as e:
+                    logger.error(f"Failed to send notification: {e}")
+                
                 raise HTTPException(
                     status_code=400,
                     detail=f"Connection failed: {test_result.get('message')}"

@@ -1,5 +1,5 @@
 """
-Image Generation Agent for AI-powered image creation
+Image Generation Agent for AI-powered image creation using Google Imagen
 """
 
 import logging
@@ -12,7 +12,7 @@ from pathlib import Path
 from services.ContentService import ContentService
 from services.LLMService import LLMService
 from services.EmbeddingService import EmbeddingService
-from utils.QdrantManager import QdrantManager
+from services.GoogleImageService import GoogleImageService
 
 logger = logging.getLogger(__name__)
 
@@ -29,24 +29,29 @@ class ImageGenerationAgent:
     - Vector storage for semantic search
     """
 
-    def __init__(self):
-        self.content_service = ContentService()
-        self.llm_service = LLMService()
-        self.embedding_service = EmbeddingService()
-        self.qdrant_client = QdrantManager()
-        self.collection_name = "image_embeddings"
+    def __init__(self, google_api_key: Optional[str] = None):
+        # Use ServiceManager for shared service instances
+        from utils.ServiceManager import get_services
+        services = get_services()
+        
+        self.content_service = services.content
+        self.llm_service = services.llm
+        self.embedding_service = services.embedding
 
-        # Diffusion model
-        self.pipe = None
-        self.model_loaded = False
-        self.model_name = os.getenv("DIFFUSION_MODEL", "stabilityai/stable-diffusion-3-medium")
+        # Initialize Google Imagen service
+        try:
+            self.google_image = GoogleImageService(api_key=google_api_key)
+            self.model_available = True
+            logger.info("Google Imagen service initialized successfully")
+        except Exception as e:
+            logger.error(f"Failed to initialize Google Imagen: {e}")
+            self.google_image = None
+            self.model_available = False
 
         # Image storage path
         self.image_dir = Path(os.getenv("IMAGE_STORAGE_PATH", "./generated_images"))
         self.image_dir.mkdir(parents=True, exist_ok=True)
 
-        # Ensure collection exists
-        self._ensure_collection()
 
         # Supported styles
         self.supported_styles = [
@@ -72,125 +77,6 @@ class ImageGenerationAgent:
             "4:3",    # Standard
             "3:4"     # Vertical
         ]
-
-    def _ensure_collection(self):
-        """Ensure the image embeddings collection exists."""
-        try:
-            if not self.qdrant_client.collection_exists(self.collection_name):
-                vector_size = self.embedding_service.get_dimension()
-                self.qdrant_client.create_collection(
-                    collection_name=self.collection_name,
-                    vector_size=vector_size,
-                    distance="Cosine"
-                )
-                logger.info(f"Created collection: {self.collection_name}")
-        except Exception as e:
-            logger.error(f"Error ensuring collection: {e}")
-
-    def _load_model(self):
-        """Load the diffusion model (lazy loading)."""
-        if self.model_loaded:
-            return
-
-        try:
-            logger.info(f"Loading diffusion model: {self.model_name}")
-
-            # Import here to avoid loading if not needed
-            from diffusers import StableDiffusionPipeline
-            import torch
-            from huggingface_hub import whoami
-
-            # Determine device
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            logger.info(f"Using device: {device}")
-
-            # Check for Hugging Face token for gated models
-            hf_token = os.environ.get("HUGGINGFACEHUB_TOKEN")
-            if not hf_token:
-                logger.warning(
-                    "HUGGINGFACEHUB_TOKEN not set. If the model is gated (e.g. stabilityai/stable-diffusion-2-1) "
-                    "you must set HUGGINGFACEHUB_TOKEN in the environment or use `huggingface-cli login`."
-                )
-
-            # If token exists, do a whoami check (helps debug invalid token)
-            if hf_token:
-                try:
-                    info = whoami(token=hf_token)
-                    logger.info(f"Hugging Face auth OK: user={info.get('name')}")
-                except Exception as ex:
-                    logger.warning(f"Hugging Face token seems invalid: {ex}")
-
-            if device == "cpu":
-                logger.warning("Running on CPU - image generation will be slower (minutes per image). Install CUDA-enabled PyTorch if you have an NVIDIA GPU.")
-
-            # Decide dtype only for CUDA
-            torch_dtype = torch.float16 if device == "cuda" else None
-
-            # Load pipeline with explicit token usage if available
-            from_pretrained_kwargs = {
-                "safety_checker": None,
-                "requires_safety_checker": False
-            }
-            if torch_dtype is not None:
-                from_pretrained_kwargs["torch_dtype"] = torch_dtype
-
-            # Pass token explicitly if present (safe even if None)
-            self.pipe = StableDiffusionPipeline.from_pretrained(
-                self.model_name,
-                use_auth_token=hf_token if hf_token else None,
-                **from_pretrained_kwargs
-            )
-
-            # Move to device
-            self.pipe = self.pipe.to(device)
-
-            # Memory optimizations
-            try:
-                self.pipe.enable_attention_slicing()
-            except Exception:
-                logger.debug("enable_attention_slicing not available for this pipeline")
-
-            if device == "cuda":
-                try:
-                    # xformers helps a lot but may not be installed
-                    self.pipe.enable_xformers_memory_efficient_attention()
-                    logger.info("Enabled xformers memory efficient attention")
-                except Exception:
-                    logger.warning("xformers unavailable; consider installing for performance")
-
-            # On CPU also enable slicing
-            if device == "cpu":
-                try:
-                    self.pipe.enable_attention_slicing()
-                    logger.info("Enabled CPU attention slicing")
-                except Exception:
-                    logger.debug("CPU attention slicing not available")
-
-            self.model_loaded = True
-            logger.info("Diffusion model loaded successfully")
-
-        except ImportError as e:
-            logger.error(f"Failed to import diffusers/torch/hf: {e}")
-            raise ImportError(
-                "Missing packages. Install: pip install diffusers transformers accelerate huggingface_hub safetensors"
-            )
-        except Exception as e:
-            # Trap HF auth / repo errors and give specific hints
-            msg = str(e)
-            logger.error(f"Failed to load diffusion model: {msg}")
-
-            if "Repository Not Found" in msg or "401" in msg or "403" in msg:
-                raise RuntimeError(
-                    "Failed to fetch model from Hugging Face. Possible causes:\n"
-                    " - HUGGINGFACEHUB_TOKEN not set or invalid\n"
-                    " - You haven't accepted the model license on Hugging Face\n"
-                    " - The repo id is wrong or private\n\n"
-                    "Fixes: set HUGGINGFACEHUB_TOKEN, run `huggingface-cli login`, visit the model page and accept license, or use a public/local model."
-                ) from e
-
-            # Re-raise other exceptions
-            raise
-
 
     def _save_image(self, image, prompt: str, user_id: int, image_index: int = 0) -> str:
         """
@@ -494,7 +380,7 @@ Return only the enhanced prompt, no explanations."""
         user_id: int = 0
     ) -> Dict[str, Any]:
         """
-        Generate images using Stable Diffusion.
+        Generate images using Google Imagen.
 
         Args:
             prompt: Enhanced prompt
@@ -508,123 +394,48 @@ Return only the enhanced prompt, no explanations."""
             Dict with generated image data
         """
         try:
-            # Load model (lazy loading)
-            self._load_model()
-
-            # Get dimensions based on aspect ratio
-            width, height = self._get_dimensions(aspect_ratio)
+            # Check if Google Imagen is available
+            if not self.model_available or not self.google_image:
+                return {
+                    "success": False,
+                    "message": "Google Imagen service not available. Please check GOOGLE_API_KEY."
+                }
 
             # Add style-specific modifications to prompt
             styled_prompt = self._apply_style_to_prompt(prompt, style)
 
-            logger.info(f"Generating {num_images} image(s) with prompt: {styled_prompt[:100]}...")
+            logger.info(f"Generating {num_images} image(s) with Google Imagen: {styled_prompt[:100]}...")
 
-            # Run generation in thread pool to avoid blocking
-            images_data = []
+            # Generate images using Google Imagen (without safety_filter parameter)
+            result = await asyncio.to_thread(
+                self.google_image.generate_images,
+                prompt=styled_prompt,
+                negative_prompt=negative_prompt,
+                aspect_ratio=aspect_ratio,
+                num_images=num_images
+            )
 
-            for i in range(num_images):
-                logger.info(f"Generating image {i+1}/{num_images}...")
+            if not result.get("success"):
+                logger.error(f"Imagen generation failed: {result.get('error')}")
+                return {
+                    "success": False,
+                    "message": result.get("error", "Failed to generate images")
+                }
 
-                # Generate image
-                result = await asyncio.to_thread(
-                    self._generate_single_image,
-                    styled_prompt,
-                    negative_prompt,
-                    width,
-                    height,
-                    i
-                )
-
-                if result:
-                    # Save image to disk
-                    image_path = self._save_image(
-                        result["image"],
-                        prompt,
-                        user_id,
-                        i
-                    )
-
-                    # Prepare image data
-                    images_data.append({
-                        "url": f"/images/{image_path}",
-                        "path": image_path,
-                        "seed": result.get("seed", 0),
-                        "width": width,
-                        "height": height,
-                        "format": "png"
-                    })
-
-                    logger.info(f"Image {i+1}/{num_images} generated successfully")
+            images = result.get("images", [])
+            logger.info(f"Successfully generated {len(images)} images with Google Imagen")
 
             return {
                 "success": True,
-                "images": images_data
+                "images": images
             }
 
-        except ImportError as e:
-            logger.error(f"Missing dependencies: {e}")
-            return {
-                "success": False,
-                "message": "Image generation dependencies not installed. Install with: pip install diffusers torch transformers accelerate"
-            }
         except Exception as e:
-            logger.error(f"Error generating images: {e}")
+            logger.error(f"Error generating images with Imagen: {e}")
             return {
                 "success": False,
                 "message": f"Failed to generate images: {str(e)}"
             }
-
-    def _generate_single_image(
-        self,
-        prompt: str,
-        negative_prompt: str,
-        width: int,
-        height: int,
-        seed: int
-    ) -> Optional[Dict[str, Any]]:
-        """
-        Generate a single image (runs in thread pool).
-
-        Args:
-            prompt: Styled prompt
-            negative_prompt: Negative prompt
-            width: Image width
-            height: Image height
-            seed: Random seed for reproducibility
-
-        Returns:
-            Dict with image and metadata
-        """
-        try:
-            import torch
-
-            # Set random seed for reproducibility
-            generator = torch.Generator(device=self.pipe.device).manual_seed(seed)
-
-            # Adjust steps based on device (CPU is slower)
-            num_steps = 10 if self.pipe.device.type == "cpu" else 30
-
-            logger.info(f"Generating image with {num_steps} steps on {self.pipe.device.type}")
-
-            # Generate image
-            result = self.pipe(
-                prompt=prompt,
-                negative_prompt=negative_prompt,
-                num_inference_steps=num_steps,  # Reduced for CPU
-                guidance_scale=7.5,             # How closely to follow prompt
-                width=width,
-                height=height,
-                generator=generator
-            )
-
-            return {
-                "image": result.images[0],
-                "seed": seed
-            }
-
-        except Exception as e:
-            logger.error(f"Error in single image generation: {e}")
-            return None
 
     def _apply_style_to_prompt(self, prompt: str, style: str) -> str:
         """
@@ -743,7 +554,8 @@ Return only the enhanced prompt, no explanations."""
         user_id: int
     ) -> bool:
         """
-        Store image embedding in Qdrant for semantic search.
+        Store image embedding (DISABLED - Qdrant not currently used).
+        Kept for future semantic search implementation.
 
         Args:
             image_data: Image data
@@ -751,44 +563,11 @@ Return only the enhanced prompt, no explanations."""
             user_id: User ID
 
         Returns:
-            True if successful
+            True (no-op)
         """
-        try:
-            # Create text for embedding (prompts + style)
-            text_to_embed = f"{image_data.get('original_prompt', '')} {image_data.get('enhanced_prompt', '')} {image_data.get('style', '')}"
-
-            # Generate embedding
-            embedding = self.embedding_service.embed_text(text_to_embed)
-
-            # Prepare payload
-            payload = {
-                "image_id": image_id,
-                "user_id": user_id,
-                "original_prompt": image_data.get("original_prompt", ""),
-                "style": image_data.get("style"),
-                "aspect_ratio": image_data.get("aspect_ratio"),
-                "num_images": image_data.get("num_images"),
-                "created_at": image_data.get("generated_at")
-            }
-
-            # Store in Qdrant
-            success = self.qdrant_client.insert_vector(
-                collection_name=self.collection_name,
-                vector_id=image_id,
-                vector=embedding,
-                payload=payload
-            )
-
-            if success:
-                logger.info(f"Stored embedding for image {image_id}")
-            else:
-                logger.warning(f"Failed to store embedding for image {image_id}")
-
-            return success
-
-        except Exception as e:
-            logger.error(f"Error storing embedding: {e}")
-            return False
+        # Qdrant storage disabled - return success without storing
+        logger.debug(f"Embedding storage skipped for image {image_id} (Qdrant disabled)")
+        return True
 
     def get_supported_styles(self) -> List[str]:
         """Get list of supported image styles."""

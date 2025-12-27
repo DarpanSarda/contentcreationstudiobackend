@@ -27,7 +27,7 @@ class PublishingAgent:
 
     def __init__(self):
         self.content_service = ContentService()
-        self.wordpress_client = WordPressClient()
+        # self.wordpress_client = WordPressClient()
         self.db_manager = DbManager()
 
         # Supported platforms
@@ -261,7 +261,7 @@ class PublishingAgent:
         try:
             query = """
                 SELECT credentials, settings
-                FROM publishing_credentials
+                FROM platform_connections
                 WHERE user_id = %s AND platform = %s AND is_active = TRUE
             """
 
@@ -273,22 +273,36 @@ class PublishingAgent:
 
             creds_data = result[0]
 
-            # Parse JSON credentials
-            if isinstance(creds_data.get("credentials"), str):
-                credentials = json.loads(creds_data.get("credentials", "{}"))
+            # Parse JSON credentials - handle both string and dict
+            credentials_raw = creds_data.get("credentials")
+            if isinstance(credentials_raw, str):
+                credentials = json.loads(credentials_raw)
+            elif isinstance(credentials_raw, dict):
+                credentials = credentials_raw
             else:
-                credentials = creds_data.get("credentials", {})
+                logger.error(f"Invalid credentials format: {type(credentials_raw)}")
+                return None
 
-            if isinstance(creds_data.get("settings"), str):
-                settings = json.loads(creds_data.get("settings", "{}"))
+            # Parse settings - handle both string and dict
+            settings_raw = creds_data.get("settings")
+            if settings_raw:
+                if isinstance(settings_raw, str):
+                    settings = json.loads(settings_raw)
+                elif isinstance(settings_raw, dict):
+                    settings = settings_raw
+                else:
+                    settings = {}
             else:
-                settings = creds_data.get("settings", {})
+                settings = {}
 
             return {
                 **credentials,
                 "settings": settings
             }
 
+        except json.JSONDecodeError as e:
+            logger.error(f"Error parsing {platform} credentials JSON: {e}")
+            return None
         except Exception as e:
             logger.error(f"Error getting {platform} credentials: {e}")
             return None
@@ -335,73 +349,92 @@ class PublishingAgent:
                 "message": f"Failed to publish to {platform}: {str(e)}"
             }
 
+    def _get_wordpress_client(self, credentials: Dict[str, Any]) -> WordPressClient:
+        """
+        Create WordPress client instance with user credentials.
+        
+        Args:
+            credentials: Dict with site_url, username, app_password
+            
+        Returns:
+            WordPressClient instance
+        """
+        return WordPressClient(
+            site_url=credentials.get("site_url"),
+            username=credentials.get("username"),
+            app_password=credentials.get("app_password")
+        )
+
     async def _publish_to_wordpress(
         self,
         content: Dict[str, Any],
         settings: Dict[str, Any],
         credentials: Dict[str, Any]
     ) -> Dict[str, Any]:
-        """
-        Publish content to WordPress.
-
-        Args:
-            content: Content to publish
-            settings: WordPress settings (status, categories, tags, etc.)
-            credentials: WordPress credentials (site_url, username, password)
-
-        Returns:
-            Publishing result with URL
-        """
+        """Publish content to WordPress."""
         try:
-            # Initialize WordPress client with credentials
-            wp_client = WordPressClient(
-                site_url=credentials.get("site_url"),
-                username=credentials.get("username"),
-                password=credentials.get("password")
-            )
+            logger.info(f"Publishing content to WordPress...")
 
-            # Prepare post data
-            post_data = {
-                "title": content.get("title"),
-                "content": content.get("content"),
-                "status": settings.get("status", "draft"),  # draft, publish, pending
-                "categories": settings.get("categories", []),
-                "tags": settings.get("tags", []),
-                "featured_media": settings.get("featured_media"),
-                "excerpt": settings.get("excerpt", "")
-            }
-
-            # Add SEO data if available
-            if content.get("body", {}).get("seo"):
-                seo = content["body"]["seo"]
-                post_data["meta"] = {
-                    "seo_title": seo.get("seo_title"),
-                    "seo_description": seo.get("seo_description")
+            # Create WordPress client with credentials
+            wp_client = self._get_wordpress_client(credentials)
+            
+            # Test connection
+            if not wp_client.test_connection():
+                return {
+                    "success": False,
+                    "error": "CONNECTION_FAILED",
+                    "message": "Failed to connect to WordPress site"
                 }
 
-            # Publish to WordPress
-            result = await wp_client.create_post(post_data)
+            # Extract content data (content is already formatted from _format_for_platform)
+            title = content.get("title", "Untitled")
+            body = content.get("content", "")
+            
+            # If body is empty, try getting from body field
+            if not body:
+                body_data = content.get("body", {})
+                if isinstance(body_data, dict):
+                    body = body_data.get("content", "")
+                else:
+                    body = str(body_data)
+
+            # Prepare post settings
+            status = settings.get("status", "draft")
+            categories = settings.get("categories", [])
+            tags = settings.get("tags", [])
+
+            # Create post
+            result = wp_client.create_post(
+                title=title,
+                content=body,
+                status=status,
+                categories=categories,
+                tags=tags
+            )
 
             if result.get("success"):
+                logger.info(f"WordPress post created: {result.get('url')}")
+
                 return {
                     "success": True,
+                    "post_id": result.get("post_id"),
                     "url": result.get("url"),
-                    "post_id": result.get("id"),
-                    "published_at": datetime.utcnow().isoformat()
+                    "status": result.get("status"),
+                    "published_at": datetime.now().isoformat()
                 }
             else:
                 return {
                     "success": False,
-                    "error": "WP_PUBLISH_FAILED",
-                    "message": result.get("message", "WordPress publishing failed")
+                    "error": result.get("error"),
+                    "message": result.get("message")
                 }
 
         except Exception as e:
             logger.error(f"Error publishing to WordPress: {e}")
             return {
                 "success": False,
-                "error": "WP_ERROR",
-                "message": f"WordPress error: {str(e)}"
+                "error": "PUBLISHING_ERROR",
+                "message": str(e)
             }
 
     async def _publish_to_twitter(
@@ -549,7 +582,7 @@ class PublishingAgent:
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 """
 
-                status = "published" if result.get("success") else "failed"
+                status = "success" if result.get("success") else "failed"
                 url = result.get("url")
                 published_at = result.get("published_at") if result.get("success") else None
                 error_message = result.get("message") if not result.get("success") else None
@@ -559,7 +592,8 @@ class PublishingAgent:
                     "error": result.get("error")
                 }
 
-                self.db_manager.execute_query(
+                # CHANGED: Use execute_update instead of execute_query
+                self.db_manager.execute_update(
                     query,
                     (
                         user_id,

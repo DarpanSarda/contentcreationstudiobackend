@@ -13,21 +13,21 @@ class WordPressClient:
     WordPress REST API client for publishing content
     """
     
-    def __init__(self, site_url: Optional[str] = "https://myblog.com", username: Optional[str]="admin", app_password: Optional[str]="app_password"):
+    def __init__(self, site_url: str, username: str, app_password: str):
         """
         Initialize WordPress client.
         
         Args:
-            site_url: WordPress site URL (e.g., https://myblog.com)
+            site_url: WordPress site URL (e.g., https://myblog.com or http://localhost/wordpress)
             username: WordPress username
-            app_password: Application password (not regular password!)
+            app_password: Application password OR regular WordPress password (if using Basic Auth plugin)
         """
         self.site_url = site_url.rstrip('/')
         self.username = username
         self.app_password = app_password
         self.api_base = f"{self.site_url}/wp-json/wp/v2"
         
-        # Setup auth
+        # Setup auth (works for both Application Passwords and Basic Auth)
         self.auth = (username, app_password)
         
         logger.info(f"WordPress client initialized for: {site_url}")
@@ -325,12 +325,12 @@ class WordPressClient:
                 "message": str(e)
             }
     
-    def test_connection(self) -> bool:
+    def test_connection(self) -> Dict[str, Any]:
         """
         Test WordPress connection.
         
         Returns:
-            bool: True if connection successful
+            dict: Connection test result with success status and details
         """
         try:
             response = requests.get(
@@ -342,8 +342,51 @@ class WordPressClient:
             response.raise_for_status()
             
             logger.info("WordPress connection test successful")
-            return True
             
+            # Get site info for additional details
+            try:
+                site_response = requests.get(
+                    f"{self.site_url}/wp-json",
+                    auth=self.auth
+                )
+                site_info = site_response.json() if site_response.ok else {}
+            except:
+                site_info = {}
+            
+            return {
+                "success": True,
+                "message": "Connection successful",
+                "details": {
+                    "site_url": self.site_url,
+                    "site_name": site_info.get("name", ""),
+                    "description": site_info.get("description", ""),
+                    "authentication": "verified"
+                }
+            }
+            
+        except requests.exceptions.HTTPError as e:
+            logger.error(f"WordPress connection test failed: {e}")
+            error_detail = ""
+            if e.response:
+                try:
+                    error_data = e.response.json()
+                    error_detail = error_data.get("message", e.response.text)
+                except:
+                    error_detail = e.response.text
+            
+            return {
+                "success": False,
+                "message": f"Connection failed: {str(e)}",
+                "details": {
+                    "error": error_detail,
+                    "status_code": e.response.status_code if e.response else None
+                }
+            }
+        
         except Exception as e:
             logger.error(f"WordPress connection test failed: {e}")
-            return False
+            return {
+                "success": False,
+                "message": f"Connection failed: {str(e)}",
+                "details": {}
+            }

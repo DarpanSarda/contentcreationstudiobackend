@@ -1,0 +1,19 @@
+# Google AI SDK for Imagen (new package)
+google-genai>=0.2.0
+
+# Image processing
+Pillow>=10.0.0
+
+# Existing dependencies (keep these)
+fastapi>=0.104.0
+uvicorn>=0.24.0
+pydantic>=2.0.0
+psycopg2-binary>=2.9.9
+python-jose[cryptography]>=3.3.0
+passlib[bcrypt]>=1.7.4
+python-multipart>=0.0.6
+redis>=5.0.0
+python-dotenv>=1.0.0
+groq>=0.4.0
+qdrant-client>=1.7.0
+sentence-transformers>=2.2.2

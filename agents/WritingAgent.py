@@ -13,8 +13,10 @@ from services.ContentService import ContentService
 from services.LLMService import LLMService
 from services.SearchService import SearchManager
 from services.EmbeddingService import EmbeddingService
-from utils.QdrantManager import QdrantManager
-from qdrant_client.models import Filter, FieldCondition, MatchValue
+from services.BrandVoiceService import BrandVoiceService
+from utils.BrandVoiceValidator import BrandVoiceValidator
+from utils.SEOOptimizer import SEOOptimizer
+from utils.SEOContentOptimizer import SEOContentOptimizer
 
 logger = logging.getLogger(__name__)
 
@@ -32,28 +34,19 @@ class WritingAgent:
     """
 
     def __init__(self):
-        self.content_service = ContentService()
-        self.llm_service = LLMService()
-        self.embedding_service = EmbeddingService()
-        self.qdrant_client = QdrantManager()
-        self.collection_name = "content_embeddings"
+        # Use ServiceManager for shared service instances
+        from utils.ServiceManager import get_services
+        services = get_services()
+        
+        self.content_service = services.content
+        self.llm_service = services.llm
+        self.embedding_service = services.embedding
+        self.brand_voice_service = BrandVoiceService()  # Keep separate (has state)
+        self.brand_voice_validator = BrandVoiceValidator()
+        self.seo_optimizer = SEOOptimizer()
+        self.seo_content_optimizer = SEOContentOptimizer()
 
-        # Ensure collection exists
-        self._ensure_collection()
 
-    def _ensure_collection(self):
-        """Ensure the content embeddings collection exists."""
-        try:
-            if not self.qdrant_client.collection_exists(self.collection_name):
-                vector_size = self.embedding_service.get_dimension()
-                self.qdrant_client.create_collection(
-                    collection_name=self.collection_name,
-                    vector_size=vector_size,
-                    distance="Cosine"
-                )
-                logger.info(f"Created collection: {self.collection_name}")
-        except Exception as e:
-            logger.error(f"Error ensuring collection: {e}")
 
     async def write(self, research_id: Optional[int], user_id: int, options: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -124,16 +117,66 @@ class WritingAgent:
                 content = improve_result.get("improved_content", content)
                 logger.info("Content improved successfully")
 
-            # Step 6: Generate SEO metadata (optional)
+            # Step 6: Validate brand voice (if enabled)
+            brand_voice_validation = None
+            if brand_voice and options.get("validate_brand_voice", True):
+                logger.info("Validating brand voice...")
+                validation_result = await self.brand_voice_validator.validate_brand_voice(
+                    content, brand_voice, options.get("content_type", "article")
+                )
+                if validation_result.get("success"):
+                    brand_voice_validation = validation_result.get("validation")
+                    logger.info(f"Brand voice score: {brand_voice_validation.get('score', 0)}/10")
+                    
+                    # Auto-refine if score is low
+                    if brand_voice_validation.get("score", 10) < 7.0 and options.get("auto_refine", False):
+                        logger.info("Refining content to match brand voice...")
+                        refine_result = await self.brand_voice_validator.refine_brand_voice(
+                            content, brand_voice, brand_voice_validation
+                        )
+                        if refine_result.get("success") and refine_result.get("changes_made"):
+                            content = refine_result.get("refined_content", content)
+                            logger.info("Content refined successfully")
+
+            # Step 7: Comprehensive SEO optimization (optional)
             seo_data = None
             if options.get("include_seo", True):
-                logger.info("Generating SEO metadata...")
-                seo_result = await self._generate_seo(content, options.get("topic"))
+                logger.info("Performing comprehensive SEO optimization...")
+                keywords = options.get("keywords", [options.get("topic", "")])
+                
+                # Ensure keywords is a list
+                if isinstance(keywords, str):
+                    keywords = [keywords]
+                
+                primary_keyword = keywords[0] if keywords else options.get("topic", "")
+                secondary_keywords = keywords[1:5] if len(keywords) > 1 else []
+                
+                # Step 7a: Optimize content structure (title, headings, keyword density)
+                if options.get("optimize_content_seo", True):
+                    logger.info("Optimizing content structure for SEO...")
+                    content_opt_result = await self.seo_content_optimizer.optimize_content_for_seo(
+                        content,
+                        primary_keyword,
+                        secondary_keywords,
+                        user_id
+                    )
+                    
+                    if content_opt_result.get("success"):
+                        content = content_opt_result.get("optimized_content", content)
+                        logger.info("Content structure optimized for SEO")
+                
+                # Step 7b: Analyze SEO metrics
+                seo_result = await self.seo_optimizer.optimize_content(
+                    content,
+                    keywords,
+                    options.get("topic", "Untitled"),
+                    options.get("content_type", "article")
+                )
                 if seo_result.get("success"):
-                    seo_data = seo_result.get("seo")
-                    logger.info("SEO metadata generated successfully")
+                    seo_data = seo_result
+                    logger.info(f"SEO score: {seo_data.get('seo_score', {}).get('percentage', 0)}%")
 
-            # Step 7: Prepare content data
+            # Step 8: Prepare content data
             content_data = {
                 "title": outline.get("title") or options.get("topic", "Untitled"),
                 "content": content,
@@ -143,11 +186,12 @@ class WritingAgent:
                 "length": options.get("length", "medium"),
                 "research_id": research_id,
                 "seo": seo_data,
+                "brand_voice_validation": brand_voice_validation,
                 "word_count": len(content.split()),
                 "generated_at": datetime.utcnow().isoformat()
             }
 
-            # Step 8: Save to database
+            # Step 9: Save to database
             logger.info("Saving content to database...")
             save_result = await self._save_content(content_data, user_id, research_id)
             if not save_result.get("success"):
@@ -159,7 +203,7 @@ class WritingAgent:
             content_id = save_result.get("content_id")
             logger.info(f"Content saved with ID: {content_id}")
 
-            # Step 9: Store embedding in Qdrant
+            # Step 10: Store embedding in Qdrant
             logger.info("Storing content embedding...")
             await self._store_embedding(content_data, content_id, user_id)
 
@@ -172,8 +216,10 @@ class WritingAgent:
                 "metadata": {
                     "word_count": content_data["word_count"],
                     "has_seo": seo_data is not None,
+                    "seo_score": seo_data.get("seo_score", {}).get("percentage", 0) if seo_data else 0,
                     "used_research": research_id is not None,
-                    "used_brand_voice": brand_voice is not None
+                    "used_brand_voice": brand_voice is not None,
+                    "brand_voice_score": brand_voice_validation.get("score", 0) if brand_voice_validation else 0
                 }
             }
 
@@ -248,74 +294,40 @@ class WritingAgent:
 
     async def _get_brand_voice(self, user_id: int, limit: int = 3) -> Dict[str, Any]:
         """
-        Get brand voice examples from Qdrant (user's past content).
-
+        Get brand voice settings from database.
+        
         Args:
             user_id: User ID
-            limit: Number of examples to retrieve
-
+            limit: Not used (kept for compatibility)
+            
         Returns:
-            Dict with success status and brand voice examples
+            Dict with success status and brand voice text for prompts
         """
         try:
-            # Get user's past content from Qdrant
-            # We'll search for high-quality content (articles/blogs)
-            filter_conditions = Filter(
-                must=[
-                    FieldCondition(
-                        key="user_id",
-                        match=MatchValue(value=user_id)
-                    ),
-                    FieldCondition(
-                        key="content_type",
-                        match=MatchValue(value="article")
-                    )
-                ]
-            )
-
-            # Create a generic query vector (we want any of user's content)
-            query_text = "high quality content writing example"
-            query_vector = self.embedding_service.embed_query(query_text)
-
-            # Search for similar content
-            results = self.qdrant_client.search(
-                collection_name=self.collection_name,
-                query_vector=query_vector,
-                limit=limit,
-                score_threshold=0.5,
-                filter_conditions=filter_conditions
-            )
-
-            if not results:
-                logger.info(f"No brand voice examples found for user {user_id}")
+            # Get brand voice settings from database using BrandVoiceService
+            brand_voice_text = self.brand_voice_service.get_brand_voice_for_prompt(user_id)
+            
+            if not brand_voice_text:
+                logger.info(f"No brand voice configured for user {user_id}")
                 return {
                     "success": True,
-                    "examples": []
+                    "examples": None
                 }
-
-            # Extract content examples
-            examples = []
-            for result in results:
-                payload = result.get("payload", {})
-                examples.append({
-                    "content": payload.get("content", "")[:500],  # First 500 chars
-                    "tone": payload.get("tone"),
-                    "content_type": payload.get("content_type")
-                })
-
-            logger.info(f"Found {len(examples)} brand voice examples")
-
+            
+            logger.info(f"Retrieved brand voice settings for user {user_id}")
+            
             return {
                 "success": True,
-                "examples": examples
+                "examples": brand_voice_text  # Return as string for prompt
             }
-
+        
         except Exception as e:
             logger.error(f"Error getting brand voice: {e}")
             return {
                 "success": False,
                 "message": f"Failed to get brand voice: {str(e)}"
             }
+
 
     async def _generate_outline(
         self,
@@ -349,11 +361,8 @@ class WritingAgent:
 
             # Add brand voice context
             if brand_voice:
-                voice_examples = "\n\n".join([
-                    f"Example {i+1} ({ex.get('tone')}):\n{ex.get('content')}"
-                    for i, ex in enumerate(brand_voice)
-                ])
-                context_parts.append(f"\n\nBrand Voice Examples:\n{voice_examples}")
+                # Brand voice is now a formatted string from BrandVoiceService
+                context_parts.append(f"\n\nBrand Voice Guidelines:\n{brand_voice}")
 
             context = "\n".join(context_parts) if context_parts else ""
 
@@ -472,7 +481,8 @@ Make the outline comprehensive, logical, and engaging."""
 
             # Add brand voice guidance
             if brand_voice:
-                context_parts.append("\n\nWrite in a similar style to the provided brand voice examples.")
+                # Brand voice is a formatted string with guidelines
+                context_parts.append(f"\n\nBrand Voice Guidelines:\n{brand_voice}")
 
             context = "\n\n".join(context_parts) if context_parts else ""
 
@@ -692,54 +702,17 @@ Generate the full content with proper formatting (use markdown for structure).""
         user_id: int
     ) -> bool:
         """
-        Store content embedding in Qdrant.
-
+        Store content embedding (DISABLED - Qdrant not currently used).
+        Kept for future semantic search implementation.
+        
         Args:
             content_data: Content data
             content_id: Content ID
             user_id: User ID
 
         Returns:
-            True if successful
+            True (no-op)
         """
-        try:
-            # Create text for embedding (title + content preview)
-            title = content_data.get("title", "")
-            content = content_data.get("content", "")
-            content_preview = " ".join(content.split()[:200])  # First 200 words
-
-            text_to_embed = f"{title}\n\n{content_preview}"
-
-            # Generate embedding
-            embedding = self.embedding_service.embed_text(text_to_embed)
-
-            # Prepare payload
-            payload = {
-                "content_id": content_id,
-                "user_id": user_id,
-                "title": title,
-                "content_type": content_data.get("content_type"),
-                "tone": content_data.get("tone"),
-                "word_count": content_data.get("word_count"),
-                "content": content_preview,
-                "created_at": content_data.get("generated_at")
-            }
-
-            # Store in Qdrant
-            success = self.qdrant_client.insert_vector(
-                collection_name=self.collection_name,
-                vector_id=content_id,
-                vector=embedding,
-                payload=payload
-            )
-
-            if success:
-                logger.info(f"Stored embedding for content {content_id}")
-            else:
-                logger.warning(f"Failed to store embedding for content {content_id}")
-
-            return success
-
-        except Exception as e:
-            logger.error(f"Error storing embedding: {e}")
-            return False
+        # Qdrant storage disabled - return success without storing
+        logger.debug(f"Embedding storage skipped for content {content_id} (Qdrant disabled)")
+        return True

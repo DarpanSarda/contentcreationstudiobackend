@@ -61,6 +61,7 @@ async def create_support_ticket(
     Creates a new support ticket and returns the ticket ID
     """
     try:
+        print("data", data)
         db = DbManager()
 
         valid_priorities = ["low", "medium", "high", "urgent"]

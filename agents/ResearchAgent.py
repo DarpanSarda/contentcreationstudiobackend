@@ -12,7 +12,7 @@ from services.ContentService import ContentService
 from services.LLMService import LLMService
 from services.SearchService import SearchManager
 from services.EmbeddingService import EmbeddingService
-from utils.QdrantManager import QdrantManager
+from services.BrandVoiceService import BrandVoiceService
 
 logger = logging.getLogger(__name__)
 
@@ -32,17 +32,18 @@ class ResearchAgent:
     def __init__(self):
         """Initialize research agent with all required services."""
         try:
-            self.search_service = SearchManager()
-            self.content_service = ContentService()
-            self.llm_service = LLMService()
-            self.embedding_service = EmbeddingService()
-            self.qdrant_client = QdrantManager()
-
+            # Use ServiceManager for shared service instances
+            from utils.ServiceManager import get_services
+            services = get_services()
+            
+            self.search_service = services.search
+            self.content_service = services.content
+            self.llm_service = services.llm
+            self.embedding_service = services.embedding
+            self.brand_voice_service = BrandVoiceService()
+            
             # Collection name for research embeddings
             self.collection_name = "research_embeddings"
-
-            # Ensure collection exists
-            self._ensure_collection()
 
             logger.info("ResearchAgent initialized successfully")
 
@@ -50,23 +51,8 @@ class ResearchAgent:
             logger.error(f"Failed to initialize ResearchAgent: {e}")
             raise
 
-    def _ensure_collection(self):
-        """Ensure Qdrant collection exists for research embeddings."""
-        try:
-            if not self.qdrant_client.collection_exists(self.collection_name):
-                dimension = self.embedding_service.get_dimension()
-                self.qdrant_client.create_collection(
-                    collection_name=self.collection_name,
-                    vector_size=dimension,
-                    distance="Cosine"
-                )
-                logger.info(f"Created Qdrant collection: {self.collection_name}")
-            else:
-                logger.info(f"Qdrant collection already exists: {self.collection_name}")
-        except Exception as e:
-            logger.warning(f"Could not ensure Qdrant collection: {e}")
 
-    async def research(self, topic: str, user_id: int, depth: str = "advanced") -> Dict[str, Any]:
+    async def research(self, topic: str, user_id: int, depth: str = "advanced", use_brand_voice: bool = False) -> Dict[str, Any]:
         """
         Main research function that orchestrates the entire research process.
 
@@ -90,11 +76,18 @@ class ResearchAgent:
         try:
             logger.info(f"Starting research for topic: {topic[:100]}... (depth: {depth})")
 
-            # Step 1: Get context from previous research (optional)
-            context = await self._get_context(topic, user_id)
+            # Step 1: Get context from previous research (DISABLED - Qdrant not used)
+            context = None  # await self._get_context(topic, user_id)
+            
+            # Step 1.5: Get brand voice (if enabled)
+            brand_voice = None
+            if use_brand_voice:
+                brand_voice = self.brand_voice_service.get_brand_voice_for_prompt(user_id)
+                if brand_voice:
+                    logger.info(f"Retrieved brand voice for user {user_id}")
 
             # Step 2: Generate search queries using LLM
-            queries_result = await self._generate_queries(topic, depth)
+            queries_result = await self._generate_queries(topic, depth, user_id)
             if not queries_result.get("success"):
                 return {
                     "success": False,
@@ -118,8 +111,8 @@ class ResearchAgent:
 
             logger.info(f"Found {search_results.get('total_results', 0)} search results")
 
-            # Step 4: Analyze results with LLM
-            analysis_result = await self._analyze_results(search_results.get("results", []), topic, context)
+            # Step 4: Analyze results with LLM (with brand voice if enabled)
+            analysis_result = await self._analyze_results(search_results.get("results", []), topic, context, brand_voice, user_id)
             if not analysis_result.get("success"):
                 return {
                     "success": False,
@@ -177,13 +170,14 @@ class ResearchAgent:
                 "research_data": None
             }
 
-    async def _generate_queries(self, topic: str, depth: str = "advanced") -> Dict[str, Any]:
+    async def _generate_queries(self, topic: str, depth: str = "advanced", user_id: int = None) -> Dict[str, Any]:
         """
         Generate search queries using LLM.
 
         Args:
             topic: Research topic
             depth: Research depth level
+            user_id: User ID for LLM service
 
         Returns:
             dict: Generated queries list
@@ -216,6 +210,9 @@ Provide a JSON response with the following structure:
 }}"""
 
             system_prompt = "You are a research assistant specialized in generating effective search queries. Always respond with valid JSON."
+
+            # Set user_id on LLM service for provider selection
+            self.llm_service.user_id = user_id
 
             response = await self.llm_service.generate_content(
                 system_prompt=system_prompt,
@@ -327,7 +324,7 @@ Provide a JSON response with the following structure:
                 "results": []
             }
 
-    async def _analyze_results(self, results: List[Dict[str, Any]], topic: str, context: Optional[Dict] = None) -> Dict[str, Any]:
+    async def _analyze_results(self, results: List[Dict[str, Any]], topic: str, context: Optional[Dict] = None, brand_voice: Optional[str] = None, user_id: int = None) -> Dict[str, Any]:
         """
         Analyze search results using LLM.
 
@@ -335,6 +332,8 @@ Provide a JSON response with the following structure:
             results: Search results to analyze
             topic: Original research topic
             context: Optional context from previous research
+            brand_voice: Optional brand voice guidelines
+            user_id: User ID for LLM service
 
         Returns:
             dict: Analysis results with summary, findings, etc.
@@ -356,10 +355,15 @@ Provide a JSON response with the following structure:
             context_text = ""
             if context:
                 context_text = f"\n\nPrevious Research Context:\n{context.get('summary', '')[:300]}"
+            
+            # Add brand voice if provided
+            brand_voice_text = ""
+            if brand_voice:
+                brand_voice_text = f"\n\nBrand Voice Guidelines:\n{brand_voice}\n\nPlease ensure the analysis and summary match this brand voice."
 
             prompt = f"""Analyze the following research sources about: {topic}
 
-{sources_text}{context_text}
+{sources_text}{context_text}{brand_voice_text}
 
 Provide a comprehensive analysis in JSON format:
 {{
@@ -383,6 +387,9 @@ Provide a comprehensive analysis in JSON format:
 }}"""
 
             system_prompt = "You are a research analyst. Analyze the provided sources and create a comprehensive research report. Always respond with valid JSON."
+
+            # Set user_id on LLM service for provider selection
+            self.llm_service.user_id = user_id
 
             response = await self.llm_service.generate_content(
                 prompt=prompt,
@@ -459,7 +466,8 @@ Provide a comprehensive analysis in JSON format:
                 "title": f"Research: {research_data.get('topic', 'Untitled')[:100]}",
                 "body": json.dumps(research_data),
                 "status": "completed",
-                "content_type": "research"
+                "content_type": "research",
+                "created_at": research_data.get("created_at")
             }
 
             # Save as content
@@ -492,7 +500,8 @@ Provide a comprehensive analysis in JSON format:
 
     async def _store_embedding(self, research_data: Dict[str, Any], research_id: str, user_id: int) -> bool:
         """
-        Generate embedding and store in Qdrant for semantic search.
+        Store research embedding (DISABLED - Qdrant not currently used).
+        Kept for future semantic search implementation.
 
         Args:
             research_data: Research data
@@ -500,47 +509,16 @@ Provide a comprehensive analysis in JSON format:
             user_id: User ID
 
         Returns:
-            bool: True if successful
+            True (no-op)
         """
-        try:
-            # Create text for embedding (topic + summary + key findings)
-            embed_text = f"{research_data.get('topic', '')}\n\n{research_data.get('summary', '')}\n\n"
-            embed_text += "\n".join(research_data.get('key_findings', []))
-
-            # Generate embedding
-            embedding = self.embedding_service.embed_text(embed_text)
-
-            # Prepare payload
-            payload = {
-                "research_id": research_id,
-                "user_id": user_id,
-                "topic": research_data.get("topic", ""),
-                "summary": research_data.get("summary", "")[:500],  # Truncate for storage
-                "created_at": research_data.get("created_at", datetime.now().isoformat())
-            }
-
-            # Store in Qdrant
-            success = self.qdrant_client.insert_vector(
-                collection_name=self.collection_name,
-                vector_id=int(research_id) if research_id.isdigit() else hash(research_id) % (10 ** 8),
-                vector=embedding,
-                payload=payload
-            )
-
-            if success:
-                logger.info(f"Stored embedding for research_id: {research_id}")
-            else:
-                logger.warning(f"Failed to store embedding for research_id: {research_id}")
-
-            return success
-
-        except Exception as e:
-            logger.error(f"Error storing embedding: {e}")
-            return False
+        # Qdrant storage disabled - return success without storing
+        logger.debug(f"Embedding storage skipped for research {research_id} (Qdrant disabled)")
+        return True
 
     async def _get_context(self, topic: str, user_id: int, limit: int = 3) -> Optional[Dict[str, Any]]:
         """
-        Get similar past research from Qdrant for context.
+        Get similar past research (DISABLED - Qdrant not currently used).
+        Kept for future semantic search implementation.
 
         Args:
             topic: Current research topic
@@ -548,45 +526,8 @@ Provide a comprehensive analysis in JSON format:
             limit: Number of similar research to retrieve
 
         Returns:
-            dict: Context from similar research or None
+            None (no-op)
         """
-        try:
-            # Generate embedding for topic
-            query_embedding = self.embedding_service.embed_query(topic)
-
-            # Search for similar research
-            results = self.qdrant_client.search(
-                collection_name=self.collection_name,
-                query_vector=query_embedding,
-                limit=limit,
-                score_threshold=0.7  # Only get highly similar results
-            )
-
-            if not results:
-                logger.info("No similar past research found")
-                return None
-
-            # Filter by user_id if needed (optional - can also search across all users)
-            user_results = [r for r in results if r.get("payload", {}).get("user_id") == user_id]
-
-            if not user_results:
-                logger.info("No similar research from this user found")
-                return None
-
-            # Combine summaries from top results
-            context_summary = "\n\n".join([
-                f"Previous research on '{r.get('payload', {}).get('topic', 'Unknown')}': {r.get('payload', {}).get('summary', '')}"
-                for r in user_results[:2]  # Top 2 most similar
-            ])
-
-            logger.info(f"Found {len(user_results)} similar past research items")
-
-            return {
-                "summary": context_summary,
-                "count": len(user_results),
-                "topics": [r.get("payload", {}).get("topic") for r in user_results]
-            }
-
-        except Exception as e:
-            logger.error(f"Error getting context: {e}")
-            return None
+        # Qdrant search disabled - return None
+        logger.debug(f"Context retrieval skipped for topic '{topic[:50]}' (Qdrant disabled)")
+        return None

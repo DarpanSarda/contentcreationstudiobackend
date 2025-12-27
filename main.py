@@ -5,7 +5,7 @@ from fastapi.security import HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 import os
-from routers import auth, content, agent, workflow, analytics, publishing, research, settings, support, user
+from routers import auth, content, agent, workflow, analytics, publishing, research, settings, support, user, websocket, billing, notifications, subscriptions, byok, usage
 from utils.DbManager import DbManager
 from services.SchedulerService import start_scheduler, stop_scheduler
 
@@ -77,6 +77,12 @@ app.include_router(research.research_router, prefix="/research", tags=["research
 app.include_router(settings.settings_router, prefix="/settings", tags=["settings"])
 app.include_router(support.support_router, prefix="/support", tags=["support"])
 app.include_router(user.user_management_router, prefix="/user", tags=["user"])
+app.include_router(billing.billing_router, prefix="/billing", tags=["billing"])
+app.include_router(notifications.notifications_router, prefix="/notifications", tags=["notifications"])
+app.include_router(subscriptions.subscriptions_router, prefix="/subscriptions", tags=["subscriptions"])
+app.include_router(byok.byok_router, prefix="/byok", tags=["byok"])
+app.include_router(usage.usage_router, prefix="/usage", tags=["usage"])
+app.include_router(websocket.router)  # WebSocket routes (no prefix needed)
 
 # Mount static files for generated images
 image_storage_path = Path(os.getenv("IMAGE_STORAGE_PATH", "./generated_images"))
